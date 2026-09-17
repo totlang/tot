@@ -86,8 +86,19 @@ pub(crate) fn tokenize(src: &str, dialect: Dialect) -> Result<Vec<Token>, Error>
 ///
 /// The dialect matters: `"(a)"` is a bare key in `.tot`, and unquoting it in a `.tott` file
 /// would turn a key into a form.
+///
+/// A key that *opens* with a byte-order mark is refused whatever else it holds. The mark is an
+/// ordinary bareword character, but [`body_start`] drops one that leads a document and the
+/// first key of a root object is written at offset 0 — so bare, `"\u{feff}a"` reads back as
+/// `a`, and a key that is nothing but the mark leaves its value standing where a key belongs
+/// and takes the rest of the document down with it. Quoted, the file opens with `"` and there
+/// is no leading mark to drop.
+///
+/// It asks about the character and not the position because an emitter has no position to ask
+/// about: [`Path::segment`](crate::Path::segment) spells a key with no document around it at
+/// all. The cost is a pair of quotes on a key that would have been safe further in.
 pub(crate) fn can_be_bare(key: &str, dialect: Dialect) -> bool {
-    !key.is_empty() && key.chars().all(|c| dialect.allows_bare(c))
+    !key.is_empty() && !key.starts_with(BOM) && key.chars().all(|c| dialect.allows_bare(c))
 }
 
 struct Lexer<'a> {

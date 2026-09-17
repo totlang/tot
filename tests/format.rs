@@ -334,6 +334,41 @@ fn a_key_holding_a_control_character_is_quoted() {
     assert_eq!(f(escaped), escaped.to_owned() + "\n");
 }
 
+/// The same rule for the one character whose meaning depends on where it sits. A leading
+/// byte-order mark is not part of the document, so a mark-led key written bare at the top of a
+/// file comes back with the mark gone — and a key that is *nothing but* the mark comes back
+/// gone entirely, leaving its value standing where a key belongs.
+#[test]
+fn a_key_opening_with_a_byte_order_mark_is_quoted() {
+    // The mark leads the key, and the key leads the document.
+    let marked = parse(r#""\ufeffa" 1"#).unwrap();
+    assert_eq!(format_value(&marked), "\"\u{feff}a\" 1\n");
+    // The proof that it has to be quoted: what the emitter wrote reads back as the same value.
+    assert_eq!(parse(&format_value(&marked)).unwrap(), marked);
+    assert_eq!(parse("\u{feff}a 1").unwrap(), parse("a 1").unwrap());
+
+    // Alone it took the rest of the document with it: bare, `b 2` was left reading as a key
+    // `2` with no value.
+    let alone = parse("\"\\ufeff\" 1\nb 2").unwrap();
+    assert_eq!(format_value(&alone), "\"\u{feff}\" 1\nb 2\n");
+    assert_eq!(parse(&format_value(&alone)).unwrap(), alone);
+    assert!(parse("\u{feff} 1\nb 2").is_err());
+
+    // `format` keeps the author's own escape where there was one...
+    assert_eq!(f(r#""\ufeffa" 1"#), "\"\\ufeffa\" 1\n");
+    // ...and puts quotes on where there was not. The lexer drops only the *first* mark, so the
+    // key here is the bareword `\u{feff}a`, which written back bare would lead the file again.
+    assert_eq!(f("\u{feff}\u{feff}a 1"), "\"\u{feff}a\" 1\n");
+    assert_eq!(
+        format_template("\u{feff}\u{feff}a 1").unwrap(),
+        "\"\u{feff}a\" 1\n"
+    );
+
+    // Only where it leads. Anywhere else the mark is an ordinary bareword character.
+    assert_eq!(f("a\u{feff}b 1"), "a\u{feff}b 1\n");
+    assert_eq!(f("z 0\n\"\\ufeffa\" 1"), "z 0\n\"\\ufeffa\" 1\n");
+}
+
 // --- templates ------------------------------------------------------------------------------
 
 /// The template fixture check, owing the same two properties `f` does — except that a template

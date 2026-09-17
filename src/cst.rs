@@ -8,6 +8,7 @@
 
 use crate::error::{Error, Span};
 use crate::lex::{Dialect, Token, TokenKind, can_be_bare};
+use crate::value::write_escaped;
 
 /// One line of the run-up to an item.
 #[derive(Debug)]
@@ -251,7 +252,7 @@ impl<'a> Builder<'a, '_> {
             let raw = &self.src[span.start..span.end];
             let (text, name) = match &token.kind {
                 TokenKind::Str(cooked) => (render_key(raw, cooked, self.dialect), cooked.clone()),
-                TokenKind::Bareword => (raw.to_string(), raw.to_string()),
+                TokenKind::Bareword => (render_key(raw, raw, self.dialect), raw.to_string()),
                 _ => return Err(internal()),
             };
             self.pos += 1;
@@ -391,11 +392,21 @@ impl<'a> Builder<'a, '_> {
 /// verbatim, escapes and all.
 ///
 /// The dialect is what stops `"(a)" 1` in a template from being unquoted into a form.
+///
+/// A key the author wrote bare asks too, and has to. The key of `\u{feff}\u{feff}a 1` is a
+/// bareword opening with a mark — the lexer dropped only the first — and written back as it
+/// was found it leads the file again, where the next read drops that one too. There is no
+/// author quoting to fall back on there, so this puts quotes on.
 fn render_key(raw: &str, cooked: &str, dialect: Dialect) -> String {
     if can_be_bare(cooked, dialect) {
         cooked.to_string()
-    } else {
+    } else if raw.starts_with('"') {
         raw.to_string()
+    } else {
+        let mut out = String::from("\"");
+        write_escaped(&mut out, cooked);
+        out.push('"');
+        out
     }
 }
 

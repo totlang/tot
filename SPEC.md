@@ -289,6 +289,11 @@ This is lossy by construction — `tot → toml → tot` does not round-trip thr
     not part of the first key, and it occupies no column in a diagnostic — but it is not part
     of the canonical form either, and an editor that writes one leaves a file that looks
     already-formatted and is not.
+  - Which is also why **a key that opens with a mark is never written bare.** The first key of
+    a root object starts at offset 0, so bare it puts a mark back at the front of the file —
+    and the next read skips that one off the key, returning `"﻿a"` as `a`, and a key that
+    is nothing but the mark as nothing at all, with its value left standing where a key
+    belongs. Quoted, the file opens with `"` and there is no leading mark to skip.
 - `,` and `:` deleted.
 - Keys eagerly unquoted wherever legal: `"address"` → `address`. Pasted JSON is rewritten
   into tot on first format; that's the point.
@@ -651,6 +656,11 @@ index   = "[" [0-9]+ "]"
   Unicode either, so anywhere else it is an ordinary bareword character. Diagnostics skip it
   too — a mark the lexer ignored occupies no column, and renders as nothing at all, so counting
   it would put every caret on the first line one place to the right of what it points at.
+  - The emitters pay for it in the shared quoting predicate, which is where the rule above
+    that a mark-led key is never bare lives. It asks about the character and not the position
+    because an emitter has no position to ask about: `Path::segment` spells a key with no
+    document around it to have one in. The cost is a pair of quotes on a key that would have
+    been safe further in.
 - Keep spans on every token so diagnostics can point at the *key* whose value is missing.
 - Integers and floats are separate types, each storing its original lexeme and parsing on
   demand. Integer lexemes are canonical (leading zeros are a parse error) so their equality is
