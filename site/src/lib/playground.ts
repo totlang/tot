@@ -620,7 +620,8 @@ export function start() {
   });
 
   const shareLabel = root.querySelector<HTMLElement>('[data-share-label]')!;
-  root.querySelector('[data-action="share"]')?.addEventListener('click', async () => {
+  const shareButton = root.querySelector<HTMLElement>('[data-action="share"]')!;
+  shareButton.addEventListener('click', async () => {
     state.convert.source = editors.convert.value;
     state.schema.document = editors.document.value;
     state.schema.shape = editors.shape.value;
@@ -634,7 +635,13 @@ export function start() {
     } catch {
       shareLabel.textContent = 'link in the address bar';
     }
-    setTimeout(() => (shareLabel.textContent = 'Share'), 1600);
+    // On a phone the button is only its icon and the label is hidden, so the stylesheet needs
+    // to be told when the label is saying something worth showing.
+    shareButton.dataset.flash = '';
+    setTimeout(() => {
+      shareLabel.textContent = 'Share';
+      delete shareButton.dataset.flash;
+    }, 1600);
   });
 
   // --- boot ---
@@ -645,9 +652,9 @@ export function start() {
   init()
     .then(() => {
       ready = true;
-      // Hand-written, so it has to be bumped with the crate. Nothing checks it, which is how
-      // it sat at 0.1.0 after the bump to 0.2.0.
-      drawerStatus.textContent = 'tot 0.2.0 · WebAssembly · nothing leaves your browser';
+      // The crate's version, from its manifest by way of astro.config.mjs. It was hand-written
+      // here once, and sat at 0.1.0 after the bump to 0.2.0.
+      drawerStatus.textContent = `tot ${__TOT_VERSION__} · WebAssembly · nothing leaves your browser`;
       run();
     })
     .catch((error: unknown) => {

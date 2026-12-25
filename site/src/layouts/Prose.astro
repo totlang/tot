@@ -426,4 +426,40 @@ const editUrl = `https://github.com/totlang/tot/blob/main/${sourceFile}`;
   .prose td:first-child code {
     color: var(--gold) !important;
   }
+
+  /* A headerless table is a list of terms and what they mean. Side by side on a narrow screen,
+     the unbreakable term took the whole width and pushed its meaning off the edge, so there the
+     meaning goes underneath instead. A table with real headers keeps its columns and scrolls. */
+  @media (max-width: 760px) {
+    .prose table:has(th:empty) {
+      overflow-x: visible;
+    }
+
+    .prose table:has(th:empty) :is(tbody, tr, td) {
+      display: block;
+    }
+
+    .prose table:has(th:empty) td {
+      padding-inline: 0;
+    }
+
+    .prose table:has(th:empty) td:first-child {
+      white-space: normal;
+      padding-bottom: 0;
+      border-bottom: 0;
+      font-weight: 600;
+    }
+
+    .prose table:has(th:empty) td:last-child {
+      padding-top: 0.3125rem;
+      color: var(--dim);
+    }
+
+    /* A long command wraps now, and each line of it keeps its own box. */
+    .prose table:has(th:empty) td:first-child code {
+      font-weight: 400;
+      -webkit-box-decoration-break: clone;
+      box-decoration-break: clone;
+    }
+  }
 </style>

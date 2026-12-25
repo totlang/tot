@@ -54,7 +54,7 @@ const targets = ['tot', 'json', 'yaml', 'toml'];
               stroke-width="2"
               stroke-linecap="round"></path>
           </svg>
-          Format
+          <span class="tool-text">Format</span>
           <kbd>⌘S</kbd>
         </button>
         <button class="tool" type="button" data-action="share">
@@ -65,14 +65,21 @@ const targets = ['tot', 'json', 'yaml', 'toml'];
               stroke-width="2"
               stroke-linecap="round"></path>
           </svg>
-          <span data-share-label>Share</span>
+          <span class="tool-text" data-share-label>Share</span>
         </button>
       </div>
     </div>
 
     <!-- ── stage ────────────────────────────────────────────────────── -->
+    {/* A phone has room for one half of a mode at a time, and each mode's .pane-pick chooses
+        which. They are radio buttons that the stylesheet reads, so the choice needs no script;
+        on anything wider they are not shown and both halves are. */}
     <div class="stage">
       <section class="mode" data-mode="convert">
+        <div class="pane-pick" role="radiogroup" aria-label="Show">
+          <label><input type="radio" name="pane-convert" class="pick-a" checked />input</label>
+          <label><input type="radio" name="pane-convert" class="pick-b" />output</label>
+        </div>
         <div class="split">
           <Editor id="convert-input" name="input.tot" badge="document" />
 
@@ -105,6 +112,10 @@ const targets = ['tot', 'json', 'yaml', 'toml'];
       </section>
 
       <section class="mode" data-mode="schema" hidden>
+        <div class="pane-pick" role="radiogroup" aria-label="Show">
+          <label><input type="radio" name="pane-schema" class="pick-a" checked />document</label>
+          <label><input type="radio" name="pane-schema" class="pick-b" />schema</label>
+        </div>
         <div class="split">
           <Editor id="schema-document" name="config.tot" badge="document" />
           <Editor id="schema-shape" name="config.schema.tot" badge="schema" />
@@ -112,6 +123,10 @@ const targets = ['tot', 'json', 'yaml', 'toml'];
       </section>
 
       <section class="mode" data-mode="template" hidden>
+        <div class="pane-pick" role="radiogroup" aria-label="Show">
+          <label><input type="radio" name="pane-template" class="pick-a" checked />template</label>
+          <label><input type="radio" name="pane-template" class="pick-b" />output</label>
+        </div>
         <div class="split">
           <div class="pane stack">
             <div class="file-tabs" role="tablist" aria-label="Open files" data-template-tabs></div>
@@ -627,6 +642,12 @@ const targets = ['tot', 'json', 'yaml', 'toml'];
     margin: 0;
   }
 
+  /* --- narrow and short viewports --------------------------------------------------------- */
+
+  .pane-pick {
+    display: none;
+  }
+
   @media (max-width: 900px) {
     .split {
       grid-template-columns: 1fr;
@@ -636,6 +657,256 @@ const targets = ['tot', 'json', 'yaml', 'toml'];
     .split > :first-child {
       border-right: 0;
       border-bottom: 1px solid var(--raised);
+    }
+  }
+
+  /* A phone cannot hold two stacked halves: under the bars and over the diagnostics each was
+     left a few lines, and in template mode the editor none at all. So a phone shows one half at
+     full height, chosen by .pane-pick, and the bars are cut down to make the room for it. */
+  @media (max-width: 700px) {
+    .toolbar {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 0.5rem 0.75rem;
+      padding: 0.5625rem 1.375rem;
+    }
+
+    .modes {
+      justify-self: start;
+    }
+
+    .mode-button {
+      padding-inline: 0.625rem;
+    }
+
+    .divider {
+      display: none;
+    }
+
+    .tools {
+      grid-area: 1 / 2;
+      margin-left: 0;
+    }
+
+    /* The tools are their icons alone here, with the words kept for a screen reader. */
+    .tools .tool {
+      position: relative;
+      justify-content: center;
+      min-width: 2.25rem;
+      min-height: 2.25rem;
+      padding: 0;
+    }
+
+    .tools kbd {
+      display: none;
+    }
+
+    .tool-text {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+    }
+
+    /* "link copied" has no room inside an icon, so it is flown underneath the button instead. */
+    .tool[data-flash] .tool-text {
+      top: calc(100% + 0.375rem);
+      right: 0;
+      z-index: 5;
+      width: auto;
+      height: auto;
+      overflow: visible;
+      clip-path: none;
+      padding: 0.25rem 0.5625rem;
+      background: var(--raised);
+      border: 1px solid var(--hairline);
+      border-radius: 6px;
+      font-family: var(--mono);
+      font-size: 0.7188rem;
+      color: var(--text);
+    }
+
+    .samples {
+      grid-column: 1 / -1;
+    }
+
+    .sample-chips {
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+
+    .sample-chips :global(button) {
+      flex-shrink: 0;
+      white-space: nowrap;
+    }
+
+    .mode {
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* Two tabs joined to the pane underneath: the chosen one takes the pane's colour. */
+    .pane-pick {
+      display: flex;
+      flex-shrink: 0;
+      background: var(--raised);
+    }
+
+    .pane-pick label {
+      position: relative;
+      flex: 1;
+      padding: 0.5625rem 1rem;
+      border-bottom: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 0.7813rem;
+      text-align: center;
+      color: var(--muted);
+      cursor: pointer;
+    }
+
+    .pane-pick label:has(input:checked) {
+      background: var(--code-bg);
+      border-bottom-color: transparent;
+      color: var(--gold);
+    }
+
+    .pane-pick label:has(input:focus-visible) {
+      outline: 2px solid var(--gold);
+      outline-offset: -2px;
+    }
+
+    .pane-pick input {
+      position: absolute;
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    /* The second row is only ever used where :has() is not understood and both halves show. */
+    .split {
+      flex: 1;
+      height: auto;
+      grid-template-rows: none;
+      grid-auto-rows: minmax(0, 1fr);
+    }
+
+    .mode:has(.pick-a:checked) .split > :global(:last-child),
+    .mode:has(.pick-b:checked) .split > :global(:first-child) {
+      display: none;
+    }
+
+    .tab-row {
+      min-width: 0;
+      gap: 0;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+
+    .tab {
+      padding-inline: 0.5rem;
+    }
+
+    .toggle {
+      flex-shrink: 0;
+      white-space: nowrap;
+    }
+
+    .tool.ghost {
+      flex-shrink: 0;
+      padding-inline: 0.375rem;
+    }
+
+    /* The file tabs already say which file this is. */
+    .pane.stack :global(.editor .pane-bar) {
+      display: none;
+    }
+
+    .file-tabs {
+      padding-inline: 0.625rem;
+    }
+
+    .params,
+    .imports {
+      max-height: 9rem;
+    }
+
+    .params-head .label {
+      flex-shrink: 0;
+    }
+
+    .params-note {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .drawer {
+      max-height: min(15rem, 40dvh);
+    }
+
+    .drawer-bar {
+      gap: 0.75rem;
+      padding-inline: 1.375rem;
+    }
+
+    /* One line: the counts keep their width for as long as there is any, and the status takes
+       what is left over. */
+    .counts {
+      display: block;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .counts :global(span + span) {
+      margin-left: 0.75rem;
+    }
+
+    .drawer-status {
+      flex: 1 1 0;
+      min-width: 0;
+      overflow: hidden;
+      text-align: right;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .drawer-body {
+      padding: 0.75rem 1.375rem 1rem;
+    }
+  }
+
+  /* The narrowest phones: the mode switch tightens so the tools still fit beside it. */
+  @media (max-width: 350px) {
+    .toolbar {
+      padding-inline: 1rem;
+    }
+
+    .mode-button {
+      padding-inline: 0.3125rem;
+      font-size: 0.7188rem;
+    }
+  }
+
+  /* A viewport too short for the bars and an editor both, a phone on its side for one, gets an
+     ordinary scrolling page with a stage of fixed height. Base.astro lets the body scroll. */
+  @media (max-height: 560px) {
+    .play {
+      height: auto;
+      min-height: 100dvh;
+    }
+
+    .stage {
+      flex: none;
+      height: 30rem;
+    }
+
+    .drawer {
+      max-height: none;
     }
   }
 </style>

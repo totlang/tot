@@ -109,4 +109,12 @@ const canonical = new URL(Astro.url.pathname, Astro.site);
     height: 100dvh;
     overflow: hidden;
   }
+
+  /* Too short to fill usefully, so the page scrolls instead: see the same query in play.astro. */
+  @media (max-height: 560px) {
+    body.fill {
+      height: auto;
+      overflow: visible;
+    }
+  }
 </style>
