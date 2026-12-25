@@ -319,14 +319,16 @@ fn check(args: &[String]) -> Result<ExitCode, String> {
         if warnings.is_empty() && violations.is_empty() {
             continue;
         }
-        // One write for the file rather than one per diagnostic. Stderr is unbuffered, and a
-        // generated document can earn tens of thousands of these.
+        // One write for the file rather than one per diagnostic, and one reading of it to
+        // find the lines rather than one per diagnostic. Stderr is unbuffered, and a generated
+        // document can earn tens of thousands of these.
         let mut report = format!("tot: in {}\n", source.label());
+        let lines = tot::LineIndex::new(&src);
         for violation in &violations {
-            report.push_str(&violation.render(&src));
+            report.push_str(&violation.render_with(&lines));
         }
         for warning in &warnings {
-            report.push_str(&warning.render(&src));
+            report.push_str(&warning.render_with(&lines));
         }
         write_err(&report);
         status.invalid();

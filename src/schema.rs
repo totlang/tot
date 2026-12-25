@@ -91,10 +91,25 @@ impl Violation {
             Some(span) => {
                 crate::error::render("error", span, &self.to_string(), self.help.as_deref(), src)
             }
-            None => match &self.help {
-                Some(help) => format!("error: {self} (help: {help})\n"),
-                None => format!("error: {self}\n"),
-            },
+            None => self.render_unplaced(),
+        }
+    }
+
+    /// [`render`](Violation::render), for a caller with a [`LineIndex`](crate::LineIndex) of
+    /// the document. A check reports every violation rather than the first, so there can be
+    /// as many as the document has members.
+    pub fn render_with(&self, index: &crate::LineIndex<'_>) -> String {
+        match self.span {
+            Some(span) => index.render("error", span, &self.to_string(), self.help.as_deref()),
+            None => self.render_unplaced(),
+        }
+    }
+
+    /// The single line for a violation with nowhere in the text to point.
+    fn render_unplaced(&self) -> String {
+        match &self.help {
+            Some(help) => format!("error: {self} (help: {help})\n"),
+            None => format!("error: {self}\n"),
         }
     }
 }

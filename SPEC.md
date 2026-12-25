@@ -703,6 +703,17 @@ index   = "[" [0-9]+ "]"
     document around it to have one in. The cost is a pair of quotes on a key that would have
     been safe further in.
 - Keep spans on every token so diagnostics can point at the *key* whose value is missing.
+- A diagnostic finds its own line, by searching the text before its span. That is the right
+  cost for one and the wrong one for a document that earns a warning on every line, where each
+  search starts again from the top. A caller that draws many can make a `LineIndex` of the
+  text once and draw each with it, as `tot check` does. The two ways share everything after
+  the line is found, so they draw the same text.
+  - The index is something the caller holds because the library has nowhere to keep it: a
+    diagnostic is a span and its message, and nothing ties it to the text once it is returned.
+    Having every diagnostic carry its line and column instead would pay for all of them at
+    parse time, including the ones never drawn, and would still leave the line itself to find.
+    Letting `render` take either a text or an index would have changed a signature every
+    caller already uses.
 - Integers and floats are separate types, each storing its original lexeme and parsing on
   demand. Integer lexemes are canonical (leading zeros are a parse error) so their equality is
   value equality; float equality is lexical, and `1.0`, `1.00`, and `1e0` are distinct values

@@ -355,7 +355,10 @@ index into the *path*, not the document.
 
 There is no JSON *parser* and there doesn't need to be — `parse` reads JSON directly.
 
-Errors carry a span: `e.render(src)` gives a caret diagnostic.
+Errors carry a span: `e.render(src)` gives a caret diagnostic. Each one finds its own line, so
+to print many against one text — every lint warning, every schema violation — make a
+`tot::LineIndex::new(src)` once and call `render_with(&index)` on each. It draws the same thing
+without reading the text again for every diagnostic.
 
 To edit a parsed document, `Value::get_mut` chains and `Map` has `get_mut` / `remove`:
 
@@ -461,7 +464,7 @@ src/                tot — library, zero dependencies
   convert.rs        path spelling shared by the two converters
   serde/            optional; ser.rs and de.rs, both via Value
   value.rs          Value, Integer, Float, Map
-  error.rs          Span, Error, ConvertError, shared caret rendering
+  error.rs          Span, Error, ConvertError, LineIndex, shared caret rendering
 cli/                tot-cli — binary `tot`; no dependencies beyond tot
   build.rs          resolving `(import …)` against the filesystem
 ```

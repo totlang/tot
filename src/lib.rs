@@ -49,7 +49,7 @@ pub mod serde;
 
 #[cfg(any(feature = "yaml", feature = "toml"))]
 pub use error::ConvertError;
-pub use error::{Error, Span};
+pub use error::{Error, LineIndex, Span};
 pub use fmt::{format, format_template, format_value};
 pub use lex::Dialect;
 pub use lint::{Warning, lint, lint_template};

@@ -669,3 +669,61 @@ fn a_number_keeps_its_spelling_at_any_length() {
     assert_eq!(wide.as_u128(), Some(u128::MAX));
     assert_eq!(wide, tot::Integer::from_u128(u128::MAX));
 }
+
+/// A [`LineIndex`](tot::LineIndex) is a faster way to the same diagnostic, and nothing else.
+/// Every offset in a text is tried, and a few past its end, on the texts where finding a line
+/// has something to get wrong: none at all, no final newline, CRLF, tabs, characters wider
+/// than a byte (so some offsets fall inside one), and a byte-order mark, which is on the first
+/// line and takes up no column there.
+#[test]
+fn an_index_draws_what_a_search_of_the_text_draws() {
+    let texts = [
+        "",
+        "a",
+        "\n",
+        "a 1\n",
+        "a 1\nb 2",
+        "a 1\r\nb 2\r\n",
+        "\n\n\na 1\n\n",
+        "\ta {\n\t\tb 1\n\t}\n",
+        "clé \"日本\"\nüber \"😀\"\n",
+        "a \"\"\"\n  one\n  two\n  \"\"\"\nb 1\n",
+        "\u{feff}",
+        "\u{feff}a 1\nb 2\n",
+        "\u{feff}\n\u{feff}a 1\n",
+    ];
+    let mut error = tot::parse("=").unwrap_err();
+    for src in texts {
+        let index = tot::LineIndex::new(src);
+        for start in 0..=src.len() + 2 {
+            for (end, help) in [
+                (start, None),
+                (start + 1, Some("a hint")),
+                (src.len() + 9, None),
+            ] {
+                error.span = tot::Span { start, end };
+                error.help = help.map(String::from);
+                assert_eq!(
+                    error.line_col_with(&index),
+                    error.line_col(src),
+                    "{start} in {src:?}"
+                );
+                assert_eq!(
+                    error.render_with(&index),
+                    error.render(src),
+                    "{start} in {src:?}"
+                );
+            }
+        }
+    }
+
+    // And the answer itself, once, so the two are not merely wrong together.
+    let src = "a 1\n\tb =\n";
+    let error = tot::parse(src).unwrap_err();
+    let index = tot::LineIndex::new(src);
+    assert_eq!(error.line_col_with(&index), (2, 4));
+    assert_eq!(
+        error.render_with(&index),
+        "error: tot has no assignment operator\n --> 2:4\n  |\n2 | \tb =\n  | \t  ^ help: write `key value`, not `key = value`\n"
+    );
+}

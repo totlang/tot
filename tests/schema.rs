@@ -432,3 +432,21 @@ fn a_schema_error_in_an_array_carries_a_caret_too() {
     assert_eq!(&schema[e.span.start..e.span.end], "regions");
     assert!(e.message.contains("`strng` is not a type"), "{e}");
 }
+
+/// A violation with somewhere to point is drawn with an index as it is without one, and one
+/// with nowhere to point — a member that is missing — is the same single line either way.
+#[test]
+fn violations_drawn_with_an_index_are_the_same_violations() {
+    let document = "name 1\nversion \"three\"\nlisten {\n\thost \"h\"\n\tport \"p\"\n}\nregions [1 \"ok\" 2]\nlabels {a 1}\n";
+    let violations = Schema::parse(SHAPE).unwrap().check(document).unwrap();
+    assert!(
+        violations.iter().any(|v| v.span.is_none()),
+        "one that is missing"
+    );
+    assert!(violations.iter().filter(|v| v.span.is_some()).count() >= 5);
+
+    let index = tot::LineIndex::new(document);
+    for violation in &violations {
+        assert_eq!(violation.render_with(&index), violation.render(document));
+    }
+}

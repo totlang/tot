@@ -4,7 +4,7 @@
 use std::fmt;
 
 use crate::cst::{self, Body, Item, Node};
-use crate::error::{self, Error, Span};
+use crate::error::{self, Error, LineIndex, Span};
 use crate::lex::Dialect;
 
 /// Something legal but worth a second look.
@@ -36,6 +36,18 @@ impl Warning {
             self.help.as_deref(),
             src,
         )
+    }
+
+    /// [`line_col`](Warning::line_col), for a caller with a [`LineIndex`] of the text.
+    pub fn line_col_with(&self, index: &LineIndex<'_>) -> (usize, usize) {
+        index.line_col(self.span.start)
+    }
+
+    /// [`render`](Warning::render), for a caller with a [`LineIndex`] of the text. A document
+    /// can earn a warning on every line, and this is how to print them all without reading
+    /// the document again for each.
+    pub fn render_with(&self, index: &LineIndex<'_>) -> String {
+        index.render("warning", self.span, &self.message, self.help.as_deref())
     }
 }
 

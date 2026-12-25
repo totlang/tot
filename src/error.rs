@@ -59,12 +59,90 @@ impl Error {
     pub fn render(&self, src: &str) -> String {
         render("error", self.span, &self.message, self.help.as_deref(), src)
     }
+
+    /// [`line_col`](Error::line_col), for a caller with a [`LineIndex`] of the text.
+    pub fn line_col_with(&self, index: &LineIndex<'_>) -> (usize, usize) {
+        index.line_col(self.span.start)
+    }
+
+    /// [`render`](Error::render), for a caller with a [`LineIndex`] of the text.
+    pub fn render_with(&self, index: &LineIndex<'_>) -> String {
+        index.render("error", self.span, &self.message, self.help.as_deref())
+    }
+}
+
+/// Where the lines of a text begin, found once so that many diagnostics can share the answer.
+///
+/// A diagnostic names a line, and a span is a byte offset, so something has to count the lines
+/// before it. [`Error::render`] counts them itself, which is the right cost for one diagnostic
+/// and the wrong one for a file that earns thousands: each starts again from the top, so the
+/// work grows with the two multiplied together. An index reads the text once and then answers
+/// each of them with a search.
+///
+/// It is for the caller that renders in a loop — every lint warning, every schema violation.
+/// For a single parse error, `render` is less to write and no slower. The two give the same
+/// text, byte for byte.
+///
+/// ```
+/// let src = "a\n1\nb\n2\n";
+/// let index = tot::LineIndex::new(src);
+/// for warning in tot::lint(src).unwrap() {
+///     assert_eq!(warning.render_with(&index), warning.render(src));
+/// }
+/// ```
+///
+/// It keeps the text it was made from, so there is no handing it a diagnostic's source
+/// separately and no way to pair it with the wrong one — though it has to be the text the
+/// diagnostic came from, as the `src` given to `render` does.
+#[derive(Debug, Clone)]
+pub struct LineIndex<'a> {
+    src: &'a str,
+    /// The byte each line starts at, in order. The first is past any byte-order mark, for the
+    /// reason [`Place::start`] is.
+    starts: Vec<usize>,
+}
+
+impl<'a> LineIndex<'a> {
+    /// Finds the lines of `src`, in one pass over it.
+    pub fn new(src: &'a str) -> Self {
+        let mut starts = vec![crate::lex::body_start(src)];
+        starts.extend(src.match_indices('\n').map(|(at, _)| at + 1));
+        LineIndex { src, starts }
+    }
+
+    /// Where an offset falls. The same answer as [`Place::of`], by a search of the line starts
+    /// rather than of the text.
+    fn place(&self, offset: usize) -> Place {
+        let offset = offset.min(self.src.len());
+        // Lines are numbered from 1, and the number of lines starting at or before the offset
+        // is the number of the one it is on. An offset inside a byte-order mark is before even
+        // the first start, and is on the first line all the same.
+        let line = self.starts.partition_point(|start| *start <= offset).max(1);
+        Place {
+            line,
+            start: self.starts[line - 1],
+            offset,
+        }
+    }
+
+    pub(crate) fn line_col(&self, offset: usize) -> (usize, usize) {
+        self.place(offset).line_col(self.src)
+    }
+
+    pub(crate) fn render(
+        &self,
+        label: &str,
+        span: Span,
+        message: &str,
+        help: Option<&str>,
+    ) -> String {
+        render_at(self.place(span.start), label, span, message, help, self.src)
+    }
 }
 
 /// The 1-based line and column (counted in characters) of a byte offset.
 pub(crate) fn line_col(src: &str, offset: usize) -> (usize, usize) {
-    let place = Place::of(src, offset);
-    (place.line, place.before(src).chars().count() + 1)
+    Place::of(src, offset).line_col(src)
 }
 
 /// Where a byte offset falls: which line, and where on it.
@@ -80,9 +158,9 @@ struct Place {
 
 impl Place {
     /// Two passes over the bytes before the offset and nothing else, each one a plain search
-    /// for `\n`. A diagnostic is rendered on its own, with no index to share, so a file with
-    /// thousands of them pays this once per diagnostic; decoding characters or walking
-    /// `lines()` from the top to get here made that the slowest thing `tot check` did.
+    /// for `\n`. This is for a diagnostic rendered on its own: it allocates nothing, and one
+    /// search of the text is cheaper than indexing all of it. A caller with many diagnostics
+    /// pays it once for each, which is what a [`LineIndex`] is for.
     fn of(src: &str, offset: usize) -> Place {
         let offset = offset.min(src.len());
         let before = &src.as_bytes()[..offset];
@@ -97,6 +175,11 @@ impl Place {
             start,
             offset,
         }
+    }
+
+    /// The 1-based line and column, the column counted in characters.
+    fn line_col(&self, src: &str) -> (usize, usize) {
+        (self.line, self.before(src).chars().count() + 1)
     }
 
     /// The text of the line up to the offset.
@@ -121,7 +204,20 @@ pub(crate) fn render(
     help: Option<&str>,
     src: &str,
 ) -> String {
-    let place = Place::of(src, span.start);
+    render_at(Place::of(src, span.start), label, span, message, help, src)
+}
+
+/// Draws a diagnostic whose place has been found. However it was found — by searching the
+/// text or by asking a [`LineIndex`] — everything after that is this one function, so the two
+/// cannot draw differently.
+fn render_at(
+    place: Place,
+    label: &str,
+    span: Span,
+    message: &str,
+    help: Option<&str>,
+    src: &str,
+) -> String {
     let line = place.line;
     let before = place.before(src);
     let col = before.chars().count() + 1;

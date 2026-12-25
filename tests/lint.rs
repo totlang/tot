@@ -141,3 +141,33 @@ fn warnings_render_like_errors() {
     assert!(rendered.contains("help:"), "{rendered}");
     assert_eq!(warnings[0].line_col(src), (2, 3));
 }
+
+/// A document can earn a warning on every line, which is what a line index is for: one
+/// reading of the text, shared by all of them. Each is drawn as it would be on its own.
+#[test]
+fn warnings_drawn_with_an_index_are_the_same_warnings() {
+    for src in [
+        "a\n1\nb\n2\n",
+        "\u{feff}a\n1\r\nb\r\n2\r\n",
+        "o {\n\tclé\n\t\"日本\"\n\tk\n\n\n\t[1 2]\n}\n",
+    ] {
+        let warnings = lint(src).unwrap();
+        assert!(warnings.len() >= 2, "{src:?}");
+        let index = tot::LineIndex::new(src);
+        for warning in &warnings {
+            assert_eq!(warning.line_col_with(&index), warning.line_col(src));
+            assert_eq!(warning.render_with(&index), warning.render(src));
+        }
+    }
+
+    let many: String = (0..2000).map(|i| format!("key-{i}\n{i}\n")).collect();
+    let index = tot::LineIndex::new(&many);
+    let warnings = lint(&many).unwrap();
+    assert_eq!(warnings.len(), 2000);
+    assert_eq!(warnings[1999].line_col_with(&index), (3999, 1));
+    assert!(
+        warnings[1999]
+            .render_with(&index)
+            .contains("3999 | key-1999\n")
+    );
+}

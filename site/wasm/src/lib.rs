@@ -109,13 +109,15 @@ fn warnings_for(src: &str, template: bool) -> Vec<Value> {
     } else {
         tot::lint(src)
     };
+    // There can be one of these for every line, and the page asks again on every keystroke.
+    let lines = tot::LineIndex::new(src);
     found
         .unwrap_or_default()
         .into_iter()
         .map(|warning| {
-            let (line, column) = warning.line_col(src);
+            let (line, column) = warning.line_col_with(&lines);
             object(vec![
-                ("render", string(warning.render(src))),
+                ("render", string(warning.render_with(&lines))),
                 ("line", integer(line)),
                 ("column", integer(column)),
             ])
@@ -216,9 +218,10 @@ pub fn check_schema(document: &str, schema: &str) -> String {
 
     match parsed.check(document) {
         Ok(violations) => {
+            let lines = tot::LineIndex::new(document);
             let reported: Vec<Value> = violations
                 .iter()
-                .map(|violation| object(vec![("render", string(violation.render(document)))]))
+                .map(|violation| object(vec![("render", string(violation.render_with(&lines)))]))
                 .collect();
             emit(object(vec![
                 ("ok", Value::Bool(true)),
