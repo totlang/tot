@@ -647,8 +647,11 @@ index   = "[" [0-9]+ "]"
 ### Implementation notes
 
 - Two crates. `tot` is the library — parser, formatter, JSON output — and has **no
-  dependencies**. `tot-cli` is the binary and carries the only two, a TOML parser and a YAML
-  parser, since those are the formats tot cannot read on its own.
+  dependencies by default**. The YAML and TOML converters live in it too, each behind an
+  off-by-default feature that pulls in the one parser it needs, since those are the formats tot
+  cannot read on its own. `tot-cli` is the binary and depends on nothing but the library, with
+  both features on: it has no converters of its own, so the tool and the library cannot
+  disagree.
 - Hand-written lexer + recursive-descent parser. The grammar is small enough that a generator
   buys nothing and costs error quality.
 - A leading byte-order mark is skipped. It is not whitespace, so left alone it would become
