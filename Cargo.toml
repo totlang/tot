@@ -16,7 +16,7 @@ readme = "README.md"
 keywords = ["config", "configuration", "parser", "json", "serde"]
 categories = ["config", "parser-implementations", "encoding"]
 repository = "https://github.com/totlang/tot"
-exclude = ["/.github", "/.gitattributes", "/site"]
+exclude = ["/.github", "/.gitattributes", "/site", "/AGENTS.md", "/CLAUDE.md"]
 
 # The library stays dependency-free by default; each converter pulls its parser only when its
 # feature is on.
