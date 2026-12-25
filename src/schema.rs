@@ -40,7 +40,7 @@ use std::fmt;
 use crate::cst::{self, Body, Item, Node};
 use crate::error::{Error, Span};
 use crate::lex::{Dialect, Token};
-use crate::path::{as_segment, kind};
+use crate::path::{Path, as_segment, kind};
 use crate::value::{Map, Value};
 
 /// A compiled schema.
@@ -122,10 +122,7 @@ impl Schema {
             .map(|root| Schema { root })
             .map_err(|violation| {
                 let spans = key_spans(src, &tokens);
-                let span = spans
-                    .get(&violation.path)
-                    .copied()
-                    .unwrap_or(Span::new(0, 0));
+                let span = span_for(&spans, &violation.path).unwrap_or(Span::new(0, 0));
                 let error = Error::new(span, violation.to_string());
                 match violation.help {
                     Some(help) => error.with_help(help),
@@ -146,7 +143,7 @@ impl Schema {
         if !violations.is_empty() {
             let spans = key_spans(src, &tokens);
             for violation in &mut violations {
-                violation.span = spans.get(&violation.path).copied();
+                violation.span = span_for(&spans, &violation.path);
             }
         }
         Ok(violations)
@@ -498,6 +495,23 @@ fn key_spans(src: &str, tokens: &[Token]) -> HashMap<String, Span> {
         Body::Value(node) => index_node(node, "", &mut spans),
     }
     spans
+}
+
+/// Where to point for a violation at `path`: its own key, or the nearest member it is inside.
+///
+/// Only a member has a key to point at. An array element has none, so a violation in
+/// `regions[0]` is reported against `regions` — the line a reader has to go to anyway. Without
+/// the walk outward it had no span at all, and a schema error there drew its caret at the first
+/// byte of the file.
+fn span_for(spans: &HashMap<String, Span>, path: &str) -> Option<Span> {
+    if let Some(span) = spans.get(path) {
+        return Some(*span);
+    }
+    // Every violation path is built from `as_segment` and `[n]`, so it parses; the root's is
+    // empty and does not, and the root has nothing to point at.
+    let path = Path::parse(path).ok()?;
+    path.ancestors()
+        .find_map(|ancestor| spans.get(ancestor).copied())
 }
 
 fn index(items: &[Item<'_>], path: &str, spans: &mut HashMap<String, Span>) {

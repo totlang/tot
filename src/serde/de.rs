@@ -256,6 +256,18 @@ impl<'de> de::Deserializer<'de> for Key<'de> {
         })
     }
 
+    /// A newtype around a key type is the same key, and the serializer writes it as one:
+    /// `BTreeMap<UserId, _>` comes out keyed by the id's text. Reading it back means handing
+    /// the wrapper this same deserializer, so the type inside gets to ask for the integer it
+    /// wants. Offering it the plain string instead made every such map write-only.
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Error> {
+        visitor.visit_newtype_struct(self)
+    }
+
     key_as! {
         deserialize_i8 -> visit_i8 as i8,
         deserialize_i16 -> visit_i16 as i16,
@@ -273,7 +285,7 @@ impl<'de> de::Deserializer<'de> for Key<'de> {
     // Floats are left out on purpose: the serializer refuses a float key, because a lexeme
     // like `1.0` is a poor name, so nothing round-trips through one.
     forward_to_deserialize_any! {
-        f32 f64 char str string bytes byte_buf unit unit_struct newtype_struct seq
+        f32 f64 char str string bytes byte_buf unit unit_struct seq
         tuple tuple_struct map struct identifier ignored_any
     }
 }

@@ -7,6 +7,19 @@ use std::process::ExitCode;
 
 use tot::toml::NullPolicy;
 
+/// `eprintln!`, for a stderr that may have gone away. See [`write_err`].
+macro_rules! errln {
+    ($($arg:tt)*) => {
+        write_err(&format!("{}\n", format_args!($($arg)*)))
+    };
+}
+
+/// `eprint!`, likewise.
+macro_rules! err {
+    ($($arg:tt)*) => {
+        write_err(&format!($($arg)*))
+    };
+}
 const HELP: &str = "\
 tot — JSON with the punctuation removed
 
@@ -150,7 +163,7 @@ fn main() -> ExitCode {
     match run(&args) {
         Ok(code) => code,
         Err(message) => {
-            eprintln!("tot: {message}");
+            errln!("tot: {message}");
             ExitCode::from(2)
         }
     }
@@ -208,8 +221,8 @@ fn fmt(args: &[String]) -> Result<ExitCode, String> {
         let formatted = match result {
             Ok(formatted) => formatted,
             Err(e) => {
-                eprintln!("tot: in {}", source.label());
-                eprint!("{}", e.render(&src));
+                errln!("tot: in {}", source.label());
+                err!("{}", e.render(&src));
                 status.invalid();
                 continue;
             }
@@ -226,11 +239,11 @@ fn fmt(args: &[String]) -> Result<ExitCode, String> {
             // Rewriting a file is success; only --check treats a change as a failure.
             (_, true) => {
                 status.invalid();
-                eprintln!("tot: {} is not formatted", source.label());
+                errln!("tot: {} is not formatted", source.label());
             }
             (Source::File(path), false) => {
                 if let Err(e) = std::fs::write(path, &formatted) {
-                    eprintln!("tot: {path}: {e}");
+                    errln!("tot: {path}: {e}");
                     status.broken();
                 }
             }
@@ -296,8 +309,8 @@ fn check(args: &[String]) -> Result<ExitCode, String> {
         let (warnings, violations) = match diagnose(&src, strict, schema.as_ref(), dialect) {
             Ok(found) => found,
             Err(e) => {
-                eprintln!("tot: in {}", source.label());
-                eprint!("{}", e.render(&src));
+                errln!("tot: in {}", source.label());
+                err!("{}", e.render(&src));
                 status.invalid();
                 continue;
             }
@@ -306,13 +319,16 @@ fn check(args: &[String]) -> Result<ExitCode, String> {
         if warnings.is_empty() && violations.is_empty() {
             continue;
         }
-        eprintln!("tot: in {}", source.label());
+        // One write for the file rather than one per diagnostic. Stderr is unbuffered, and a
+        // generated document can earn tens of thousands of these.
+        let mut report = format!("tot: in {}\n", source.label());
         for violation in &violations {
-            eprint!("{}", violation.render(&src));
+            report.push_str(&violation.render(&src));
         }
         for warning in &warnings {
-            eprint!("{}", warning.render(&src));
+            report.push_str(&warning.render(&src));
         }
+        write_err(&report);
         status.invalid();
     }
 
@@ -411,8 +427,8 @@ fn build_command(args: &[String]) -> Result<ExitCode, String> {
     let template = match tot::Template::parse_named(&src, &name) {
         Ok(template) => template,
         Err(e) => {
-            eprintln!("tot: in {name}");
-            eprint!("{}", e.render(&src));
+            errln!("tot: in {name}");
+            err!("{}", e.render(&src));
             return Ok(ExitCode::from(1));
         }
     };
@@ -420,7 +436,7 @@ fn build_command(args: &[String]) -> Result<ExitCode, String> {
     let document = match template.build(&params, &mut imports) {
         Ok(document) => document,
         Err(e) => {
-            eprint!("tot: {}", e.render());
+            err!("tot: {}", e.render());
             return Ok(ExitCode::from(1));
         }
     };
@@ -491,7 +507,7 @@ fn build_command(args: &[String]) -> Result<ExitCode, String> {
     // one that fails outright if a parameter has no default, or, worse, succeeds and writes a
     // document built from the defaults over the one that was just checked.
     let flags: String = given.iter().map(|flag| format!(" {flag}")).collect();
-    eprintln!(
+    errln!(
         "tot: {} is not what {name} builds — run `tot build{flags} --out={} {}`",
         path.display(),
         path.display(),
@@ -639,7 +655,7 @@ fn set(args: &[String]) -> Result<ExitCode, String> {
         return Ok(ExitCode::from(1));
     };
     if let Err(e) = path.set(&mut document, value, missing) {
-        eprintln!("tot: in {}: {e}", label(file));
+        errln!("tot: in {}: {e}", label(file));
         return Ok(ExitCode::from(1));
     }
 
@@ -679,7 +695,7 @@ fn get(args: &[String]) -> Result<ExitCode, String> {
         Err(e) => {
             // Rendered as one line: the span points into the path, so a caret under it would
             // sit beneath a line number that belongs to the document.
-            eprintln!("tot: in {}: {e}", label(file));
+            errln!("tot: in {}: {e}", label(file));
             return Ok(ExitCode::from(1));
         }
     };
@@ -737,7 +753,7 @@ fn to(args: &[String]) -> Result<ExitCode, String> {
         Format::Toml => match tot::toml::to_string(&value, nulls) {
             Ok(out) => {
                 for path in &out.dropped {
-                    eprintln!("tot: dropped null at {path} — TOML has no null");
+                    errln!("tot: dropped null at {path} — TOML has no null");
                 }
                 out.text
             }
@@ -776,7 +792,7 @@ fn from(args: &[String]) -> Result<ExitCode, String> {
         Format::Toml => match tot::toml::from_str(&src) {
             Ok(out) => {
                 for path in &out.datetimes {
-                    eprintln!("tot: datetime at {path} became a string — tot has no date type");
+                    errln!("tot: datetime at {path} became a string — tot has no date type");
                 }
                 out.value
             }
@@ -806,8 +822,8 @@ fn parse_or_report(src: &str, label: &str) -> Option<tot::Value> {
     match tot::parse(src) {
         Ok(value) => Some(value),
         Err(e) => {
-            eprintln!("tot: in {label}");
-            eprint!("{}", e.render(src));
+            errln!("tot: in {label}");
+            err!("{}", e.render(src));
             None
         }
     }
@@ -821,7 +837,7 @@ fn parse_or_report(src: &str, label: &str) -> Option<tot::Value> {
 /// this, `tot from json` and `tot from yaml` would disagree about an unreadable document.
 /// A [`tot::ConvertError`] carries a finished message, so there is no diagnostic to render.
 fn refusal(e: &tot::ConvertError) -> ExitCode {
-    eprintln!("tot: {e}");
+    errln!("tot: {e}");
     ExitCode::from(1)
 }
 
@@ -876,7 +892,7 @@ impl Source {
         match self.read_now() {
             Ok(src) => Some(src),
             Err(message) => {
-                eprintln!("tot: {message}");
+                errln!("tot: {message}");
                 status.broken();
                 None
             }
@@ -1008,6 +1024,16 @@ fn write_out(text: &str) -> Result<(), String> {
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
         Err(e) => Err(format!("writing to stdout: {e}")),
     }
+}
+
+/// Writes to stderr, and carries on if it cannot.
+///
+/// `eprintln!` panics when the write fails, the same way `print!` does, so `tot check big.tot
+/// 2>&1 | head -1` died with a Rust panic and exit 101 once the reader had what it wanted. A
+/// diagnostic that cannot be delivered has nowhere else to go, and the exit code is still owed:
+/// the command finishes and reports through that.
+fn write_err(text: &str) {
+    let _ = std::io::stderr().lock().write_all(text.as_bytes());
 }
 
 fn read_stdin() -> Result<String, String> {

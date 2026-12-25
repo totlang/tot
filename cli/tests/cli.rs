@@ -1657,3 +1657,126 @@ fn the_help_teaches_a_template_that_builds() {
     );
     assert!(out.stdout.contains("\"eu.example.net\""), "{}", out.stdout);
 }
+
+// --- things that used to crash ----------------------------------------------------------------
+
+/// Runs the binary with stderr already closed at the reading end, and returns its exit code.
+///
+/// The tool reads all of stdin before it reports anything, so closing the pipe before stdin is
+/// written means every diagnostic lands on a pipe with no reader — which is `2>&1 | head -1`
+/// after `head` has what it wanted.
+fn run_with_stderr_closed(args: &[&str], stdin: &str) -> i32 {
+    let mut child = Command::new(EXE)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn tot");
+    drop(child.stderr.take());
+    let mut input = child.stdin.take().expect("stdin is piped");
+    input.write_all(stdin.as_bytes()).expect("write stdin");
+    drop(input);
+    child.wait().expect("wait for tot").code().unwrap_or(-1)
+}
+
+/// A reader of stderr going away is the ordinary end of a pipeline, exactly as it is for
+/// stdout. The exit code is still owed, and it is the document's, not a panic's 101.
+#[test]
+fn a_closed_stderr_is_not_a_crash() {
+    assert_eq!(run_with_stderr_closed(&["check"], "kind curly"), 1);
+    assert_eq!(run_with_stderr_closed(&["fmt", "--check"], "a   1\n"), 1);
+    assert_eq!(run_with_stderr_closed(&["get", "nope"], "a 1\n"), 1);
+    assert_eq!(run_with_stderr_closed(&["nonsense"], ""), 2);
+}
+
+/// `--create` builds as long a branch as the path names. Past the depth a document may have
+/// that is a refusal: it used to write a document `tot` could not read back, and with a long
+/// enough path it overflowed the stack writing it.
+#[test]
+fn set_refuses_to_nest_deeper_than_a_document_may() {
+    for steps in [130, 5000] {
+        let path = vec!["a"; steps].join(".");
+        let out = run(&["set", "--create", &path, "1"], "b 1\n");
+        assert_eq!(out.code, 1, "{steps} steps: {}", out.stderr);
+        assert!(out.stdout.is_empty(), "{steps} steps wrote a document");
+        assert!(
+            out.stderr.contains("maximum nesting depth of 128 exceeded"),
+            "{steps} steps: {}",
+            out.stderr
+        );
+    }
+
+    // At the limit it works, and what it writes can be read.
+    let path = vec!["a"; 129].join(".");
+    let out = run(&["set", "--create", &path, "1"], "b 1\n");
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(run(&["check"], &out.stdout).code, 0);
+}
+
+/// A build is held to the depth a document may have, through its imports, so that what it
+/// writes is something `tot` reads.
+#[test]
+fn build_refuses_to_nest_deeper_than_a_document_may() {
+    let dir = TempDir::new("deep-build");
+    let nest =
+        |levels: usize, inner: &str| format!("{}{inner}{}", "[".repeat(levels), "]".repeat(levels));
+    std::fs::write(dir.file("main.tott"), "a (import \"one.tott\")\n").unwrap();
+    std::fs::write(dir.file("one.tott"), nest(100, "(import \"two.tot\")")).unwrap();
+    std::fs::write(dir.file("two.tot"), nest(100, "1")).unwrap();
+
+    let out = run_in(Some(dir.path()), &["build", "main.tott"], "");
+    assert_eq!(out.code, 1, "{}", out.stderr);
+    assert!(out.stdout.is_empty(), "wrote a document");
+    assert!(
+        out.stderr.contains("maximum nesting depth of 128 exceeded"),
+        "{}",
+        out.stderr
+    );
+
+    std::fs::write(dir.file("two.tot"), nest(20, "1")).unwrap();
+    let out = run_in(Some(dir.path()), &["build", "main.tott"], "");
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(run(&["check"], &out.stdout).code, 0);
+}
+
+/// A template reached through a network path imports relative to itself like any other.
+///
+/// Canonicalizing gives `\\?\UNC\host\share\…`, and taking only the `\\?\` off left a relative
+/// path into a directory called `UNC`. The loopback administrative share stands in for a
+/// network one; where a machine does not offer it there is nothing to test.
+#[cfg(windows)]
+#[test]
+fn a_template_on_a_network_share_can_import() {
+    let dir = TempDir::new("unc");
+    std::fs::write(dir.file("main.tott"), "a (import \"part.tot\")\n").unwrap();
+    std::fs::write(dir.file("part.tot"), "b 1\n").unwrap();
+
+    // `C:\Users\…` as `\\localhost\C$\Users\…`.
+    let local = arg(&dir.file("main.tott")).to_string();
+    let Some((drive, rest)) = local.split_once(":\\") else {
+        return;
+    };
+    let unc = format!(r"\\localhost\{drive}$\{rest}");
+    if !Path::new(&unc).exists() {
+        return;
+    }
+
+    // From somewhere else, so the name cannot be made relative to the working directory.
+    let elsewhere = TempDir::new("unc-cwd");
+    let out = run_in(Some(elsewhere.path()), &["build", &unc], "");
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(out.stdout, "a {\n  b 1\n}\n");
+}
+
+/// A YAML reader older than 1.2 takes a bare `no` for a boolean, so a string that looks like
+/// one leaves quoted.
+#[test]
+fn to_yaml_quotes_a_string_that_looks_like_something_else() {
+    let out = run(
+        &["to", "yaml"],
+        "country \"NO\"\nanswer \"yes\"\nname \"svc\"\n",
+    );
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(out.stdout, "country: \"NO\"\nanswer: \"yes\"\nname: svc\n");
+}

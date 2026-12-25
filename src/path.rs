@@ -21,7 +21,8 @@
 
 use crate::error::{Error, Span};
 use crate::lex::{Dialect, can_be_bare, unescape_at};
-use crate::value::{Map, Value, write_escaped};
+use crate::parse::MAX_DEPTH;
+use crate::value::{Map, Value, nesting, write_escaped};
 
 /// One step of a path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +71,17 @@ impl Path {
     /// The path as it was written. Spans in errors from [`get`](Path::get) index into this.
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// The paths of everything this one is inside, nearest first: `a.b` and then `a`, for
+    /// `a.b[0]`. Each is a slice of [`text`](Path::text), so it is spelled exactly as the
+    /// longer path spelled it.
+    pub(crate) fn ancestors(&self) -> impl Iterator<Item = &str> {
+        self.segments
+            .iter()
+            .rev()
+            .skip(1)
+            .map(|segment| &self.text[..segment.span.end])
     }
 
     /// Spells one key the way a path spells it.
@@ -189,6 +201,21 @@ impl Path {
 
         // A path always has at least one segment; `parse` rejects an empty one.
         let last = self.segments.len() - 1;
+
+        // Each step is one collection the value ends up inside, whether it was there or is
+        // about to be created, and all but a root object cost a bracket when written. The
+        // parser stops at `MAX_DEPTH` of those, so a `set` that went past it would write a
+        // document nothing could read back — and `Missing::Create` will build as long a branch
+        // as the path names.
+        let enclosing = self.segments.len() - usize::from(matches!(document, Value::Object(_)));
+        if enclosing + nesting(&value) > MAX_DEPTH {
+            return Err(Error::new(
+                self.segments[last].span,
+                format!("maximum nesting depth of {MAX_DEPTH} exceeded"),
+            )
+            .with_help("a document nested deeper than this could not be read back"));
+        }
+
         let parent = self.walk(document, last, missing)?;
 
         match (&self.segments[last].step, parent) {

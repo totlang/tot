@@ -3,7 +3,8 @@
 use serde::ser::{self, Serialize};
 
 use super::Error;
-use crate::value::{Float, Integer, Map, Value};
+use crate::parse::MAX_DEPTH;
+use crate::value::{Float, Integer, Map, Value, nesting};
 
 /// Serialize a value into tot text.
 ///
@@ -11,8 +12,20 @@ use crate::value::{Float, Integer, Map, Value};
 /// let map = std::collections::BTreeMap::from([("port", 8080)]);
 /// assert_eq!(tot::to_string(&map).unwrap(), "port 8080\n");
 /// ```
+///
+/// A structure nested deeper than a document may be is an error, since the text it would
+/// produce is text [`from_str`](crate::from_str) refuses.
 pub fn to_string<T: Serialize + ?Sized>(value: &T) -> Result<String, Error> {
-    Ok(crate::format_value(&to_value(value)?))
+    let value = to_value(value)?;
+    // A root object is written without braces, so it is the one collection that costs none.
+    let brackets = nesting(&value) - usize::from(matches!(value, Value::Object(_)));
+    if brackets > MAX_DEPTH {
+        return Err(Error::new(format!(
+            "maximum nesting depth of {MAX_DEPTH} exceeded: \
+             a document nested deeper than this could not be read back"
+        )));
+    }
+    Ok(crate::format_value(&value))
 }
 
 /// Serialize a value into a [`Value`].

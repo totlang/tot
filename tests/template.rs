@@ -913,3 +913,191 @@ fn map_and_get_arities_are_checked() {
         assert!(message.contains(expected), "`{src}`: {message}");
     }
 }
+
+// --- what a build costs, and how deep it may go ---------------------------------------------------
+
+/// A duplicate key is looked for in a set once an object is long enough that scanning the
+/// members already read would be quadratic. The answer must not change at the switch.
+#[test]
+fn a_duplicate_key_is_caught_in_an_object_of_any_length() {
+    for members in [2usize, 16, 17, 18, 200, 5000] {
+        let distinct: String = (0..members).map(|i| format!("k{i} (str {i})\n")).collect();
+        let built = Template::parse(&distinct)
+            .unwrap_or_else(|e| panic!("{members} members: {}", e.render(&distinct)))
+            .evaluate(&Params::new())
+            .unwrap();
+        assert_eq!(built.as_object().unwrap().len(), members);
+
+        // Repeating the first key, the last, and one in the middle, each at the very end.
+        for repeated in [0, members / 2, members - 1] {
+            let src = format!("{distinct}k{repeated} 1\n");
+            let error = Template::parse(&src).expect_err("a duplicate");
+            assert_eq!(
+                error.message,
+                format!("duplicate key `k{repeated}`"),
+                "{members} members"
+            );
+            assert_eq!(
+                &src[error.span.start..error.span.end],
+                format!("k{repeated}")
+            );
+        }
+    }
+}
+
+/// An import inside a `map`'s body is evaluated once per element. The importer is asked for
+/// the file once: after that the build knows which file the path names and has its value.
+#[test]
+fn an_import_in_a_map_body_is_loaded_once() {
+    let mut importer = Files::new(&[
+        ("table.tot", "a 1 b 2 c 3"),
+        ("keys.tot", r#"["a" "b" "c" "a" "b" "c" "a" "b"]"#),
+    ]);
+    let built = Template::parse_named(
+        r#"picked (map (get (it) (import "table.tot")) (import "keys.tot"))"#,
+        "main.tott",
+    )
+    .unwrap()
+    .build(&Params::new(), &mut importer)
+    .expect("builds");
+
+    assert_eq!(
+        tot::json::to_string(&built),
+        r#"{"picked":[1,2,3,1,2,3,1,2]}"#
+    );
+    assert_eq!(importer.loads, 2, "one load per file, not one per element");
+}
+
+/// A path that was written down is checked when the template is read, so `tot check` catches
+/// it. A computed one cannot be, and is still caught when it is built.
+#[test]
+fn a_written_down_path_is_checked_without_building() {
+    let error = Template::parse(r#"a (get "x..y" {x 1})"#).expect_err("not a path");
+    assert!(
+        error
+            .message
+            .contains("`x..y` is not a path: expected a member name"),
+        "{error}"
+    );
+
+    let error = Template::parse(r#"a (get 1 {x 1})"#).expect_err("not a string");
+    assert!(
+        error
+            .message
+            .contains("a path is a string, but this is an integer"),
+        "{error}"
+    );
+
+    let computed = r#"a (get (str "x." ".y") {x 1})"#;
+    assert!(Template::parse(computed).is_ok());
+    assert!(fails(computed).contains("is not a path"));
+}
+
+/// `open` and `close` around `inner`, `levels` deep.
+fn nested(levels: usize, inner: &str) -> String {
+    format!("{}{inner}{}", "[".repeat(levels), "]".repeat(levels))
+}
+
+/// One file cannot nest deeper than a document may, because the parser stops it. Several can,
+/// each stacking its own depth on the place it was imported — and a build that allowed that
+/// wrote a document `tot` then refused to read.
+#[test]
+fn nesting_is_counted_through_imports() {
+    let files = [
+        ("one.tott", nested(60, r#"(import "two.tott")"#)),
+        ("two.tott", nested(60, r#"(import "three.tot")"#)),
+        ("three.tot", nested(20, "1")),
+        ("shallow.tot", nested(3, "1")),
+    ];
+    let files: Vec<(&str, &str)> = files.iter().map(|(n, s)| (*n, s.as_str())).collect();
+
+    // 60 + 60 + 20 is past the limit of 128.
+    let message = build_with(r#"a (import "one.tott")"#, &files).unwrap_err();
+    assert!(
+        message.contains("maximum nesting depth of 128"),
+        "{message}"
+    );
+    assert!(message.contains("imported from"), "{message}");
+
+    // 60 + 60 + 3 is not, and what it builds reads back.
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(name, src)| match *name {
+            "three.tot" => (*name, "[[[1]]]"),
+            _ => (*name, *src),
+        })
+        .collect();
+    let template = Template::parse_named(r#"a (import "one.tott")"#, "main.tott").unwrap();
+    let built = template
+        .build(&Params::new(), &mut Files::new(&files))
+        .expect("within the limit");
+    let text = tot::format_value(&built);
+    assert_eq!(tot::parse(&text).expect("reads back"), built);
+}
+
+/// A file is built once and its value reused, so the second import of it never evaluates
+/// anything. It still lands somewhere, and has to fit there.
+#[test]
+fn a_reused_import_is_measured_where_it_lands() {
+    let deep = nested(100, "1");
+    let files = [("deep.tot", deep.as_str())];
+
+    let fits = r#"a (import "deep.tot") b [(import "deep.tot")]"#;
+    assert!(build_with(fits, &files).is_ok());
+
+    let src = format!(
+        r#"a (import "deep.tot") b {}"#,
+        nested(40, r#"(import "deep.tot")"#)
+    );
+    let message = build_with(&src, &files).unwrap_err();
+    assert!(
+        message.contains("maximum nesting depth of 128"),
+        "{message}"
+    );
+    assert!(message.contains("in main.tott"), "{message}");
+}
+
+/// `(it)` and a parameter put a whole value down wherever they stand, which can be further in
+/// than the place that value came from.
+#[test]
+fn a_value_a_form_puts_in_counts_toward_the_depth() {
+    let wrapped = format!("a (map {} [{}])", nested(70, "(it)"), nested(70, "1"));
+    let message = fails(&wrapped);
+    assert!(
+        message.contains("maximum nesting depth of 128"),
+        "{message}"
+    );
+
+    let src = format!("a {}", nested(70, r#"(param "p")"#));
+    let deep = tot::parse(&nested(70, "1")).unwrap();
+    let message = build(&src, &[("p", deep)]).unwrap_err();
+    assert!(
+        message.contains("maximum nesting depth of 128"),
+        "{message}"
+    );
+
+    let shallow = tot::parse(&nested(50, "1")).unwrap();
+    assert!(build(&src, &[("p", shallow)]).is_ok());
+}
+
+/// The document's root object is written without braces and costs no depth, and that is so
+/// whichever file wrote it. A document at the limit is still one when a template is nothing
+/// but an import of it; one level down it has braces again and is over.
+#[test]
+fn the_root_object_is_free_through_an_import() {
+    let at_the_limit = format!("a {}", nested(128, "1"));
+    assert!(tot::parse(&at_the_limit).is_ok());
+    let files = [("limit.tot", at_the_limit.as_str())];
+
+    let template = Template::parse_named(r#"(import "limit.tot")"#, "main.tott").unwrap();
+    let built = template
+        .build(&Params::new(), &mut Files::new(&files))
+        .expect("the document itself");
+    assert_eq!(tot::parse(&tot::format_value(&built)).unwrap(), built);
+
+    let message = build_with(r#"x (import "limit.tot")"#, &files).unwrap_err();
+    assert!(
+        message.contains("maximum nesting depth of 128"),
+        "{message}"
+    );
+}

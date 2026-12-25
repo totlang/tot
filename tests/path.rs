@@ -477,3 +477,58 @@ fn a_set_that_can_succeed_still_does() {
         r#"{"xs":[{},{"deep":{"leaf":1}}]}"#
     );
 }
+
+// --- depth ------------------------------------------------------------------------------------
+
+/// `Missing::Create` builds as long a branch as the path names. Past the depth a document may
+/// have, that is a document nothing can read back, so the set is refused and nothing is built.
+#[test]
+fn a_set_cannot_nest_deeper_than_a_document_may() {
+    let chain = |steps: usize| vec!["a"; steps].join(".");
+
+    // 129 steps is 128 braces: the root object is written without any.
+    let mut document = parse("");
+    Path::parse(&chain(129))
+        .unwrap()
+        .set(&mut document, parse("1"), tot::Missing::Create)
+        .expect("at the limit");
+    let text = tot::format_value(&document);
+    assert_eq!(tot::parse(&text).expect("reads back"), document);
+
+    let mut document = parse("b 1");
+    let error = Path::parse(&chain(130))
+        .unwrap()
+        .set(&mut document, parse("1"), tot::Missing::Create)
+        .expect_err("one too many");
+    assert_eq!(error.message, "maximum nesting depth of 128 exceeded");
+    assert_eq!(document, parse("b 1"), "a failed set changes nothing");
+
+    // A path far past the limit is the same refusal rather than a crash.
+    let error = Path::parse(&chain(100_000))
+        .unwrap()
+        .set(&mut document, parse("1"), tot::Missing::Create)
+        .expect_err("far too many");
+    assert_eq!(error.message, "maximum nesting depth of 128 exceeded");
+}
+
+/// The value counts as well as the path: a deep value set a few steps down lands past the
+/// limit as surely as a long path does.
+#[test]
+fn the_value_being_set_counts_toward_the_depth() {
+    let deep = format!("{}1{}", "[".repeat(127), "]".repeat(127));
+
+    let mut document = parse("a {}");
+    Path::parse("a.b")
+        .unwrap()
+        .set(&mut document, parse(&deep), tot::Missing::Reject)
+        .expect("one brace and 127 brackets");
+    let text = tot::format_value(&document);
+    assert_eq!(tot::parse(&text).expect("reads back"), document);
+
+    let mut document = parse("a {b {}}");
+    let error = Path::parse("a.b.c")
+        .unwrap()
+        .set(&mut document, parse(&deep), tot::Missing::Reject)
+        .expect_err("two braces and 127 brackets");
+    assert_eq!(error.message, "maximum nesting depth of 128 exceeded");
+}

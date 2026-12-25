@@ -63,19 +63,54 @@ impl Error {
 
 /// The 1-based line and column (counted in characters) of a byte offset.
 pub(crate) fn line_col(src: &str, offset: usize) -> (usize, usize) {
-    let offset = offset.min(src.len());
-    let mut line = 1;
-    let mut line_start = 0;
-    for (i, b) in src.as_bytes()[..offset].iter().enumerate() {
-        if *b == b'\n' {
-            line += 1;
-            line_start = i + 1;
+    let place = Place::of(src, offset);
+    (place.line, place.before(src).chars().count() + 1)
+}
+
+/// Where a byte offset falls: which line, and where on it.
+struct Place {
+    /// 1-based.
+    line: usize,
+    /// The first byte of the line that is text, which on the first line is past any
+    /// byte-order mark: the lexer skipped it and a terminal gives it no width.
+    start: usize,
+    /// The offset itself, clamped to the source.
+    offset: usize,
+}
+
+impl Place {
+    /// Two passes over the bytes before the offset and nothing else, each one a plain search
+    /// for `\n`. A diagnostic is rendered on its own, with no index to share, so a file with
+    /// thousands of them pays this once per diagnostic; decoding characters or walking
+    /// `lines()` from the top to get here made that the slowest thing `tot check` did.
+    fn of(src: &str, offset: usize) -> Place {
+        let offset = offset.min(src.len());
+        let before = &src.as_bytes()[..offset];
+        let line = 1 + before.iter().filter(|b| **b == b'\n').count();
+        let start = before
+            .iter()
+            .rposition(|b| *b == b'\n')
+            .map_or(0, |at| at + 1)
+            .max(crate::lex::body_start(src));
+        Place {
+            line,
+            start,
+            offset,
         }
     }
-    // The first line begins after any byte-order mark, which the lexer skipped and which a
-    // terminal gives no width. On every later line this is already past it.
-    let line_start = line_start.max(crate::lex::body_start(src)).min(offset);
-    (line, src[line_start..offset].chars().count() + 1)
+
+    /// The text of the line up to the offset.
+    fn before<'a>(&self, src: &'a str) -> &'a str {
+        // An offset inside the mark itself has nothing before it.
+        src.get(self.start..self.offset).unwrap_or("")
+    }
+
+    /// The whole line, without its terminator.
+    fn text<'a>(&self, src: &'a str) -> &'a str {
+        let rest = src.get(self.start..).unwrap_or("");
+        let line = rest.find('\n').map_or(rest, |end| &rest[..end]);
+        line.strip_suffix('\r').unwrap_or(line)
+    }
 }
 
 /// Shared by errors and lint warnings, so the two read alike.
@@ -86,14 +121,20 @@ pub(crate) fn render(
     help: Option<&str>,
     src: &str,
 ) -> String {
-    let (line, col) = line_col(src, span.start);
-    let text = src.lines().nth(line - 1).unwrap_or("");
-    // The mark has to come off the printed line as well as out of the column, or the two
-    // disagree by exactly the width the terminal does not give it.
-    let text = match line {
-        1 => text.strip_prefix(crate::lex::BOM).unwrap_or(text),
-        _ => text,
-    };
+    let place = Place::of(src, span.start);
+    let line = place.line;
+    let before = place.before(src);
+    let col = before.chars().count() + 1;
+    // The mark came off the line when the place was found, so the printed line and the column
+    // cannot disagree by the width the terminal does not give it.
+    let text = place.text(src);
+    // The caret is brought under the span by repeating the line's own tabs. A tab is as wide
+    // as the terminal says it is, so a space standing in for one lands the caret short by
+    // however much that is, on exactly the files that indent with them.
+    let indent: String = before
+        .chars()
+        .map(|c| if c == '\t' { '\t' } else { ' ' })
+        .collect();
     // Clamp the caret to the first line of the span so a multi-line string doesn't
     // underline the whole document.
     let width = src
@@ -109,11 +150,7 @@ pub(crate) fn render(
     out.push_str(&format!("{pad}--> {line}:{col}\n"));
     out.push_str(&format!("{pad} |\n"));
     out.push_str(&format!("{line} | {text}\n"));
-    out.push_str(&format!(
-        "{pad} | {}{}",
-        " ".repeat(col - 1),
-        "^".repeat(width)
-    ));
+    out.push_str(&format!("{pad} | {indent}{}", "^".repeat(width)));
     if let Some(help) = help {
         out.push_str(&format!(" help: {help}"));
     }

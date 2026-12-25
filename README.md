@@ -215,6 +215,9 @@ Things worth knowing:
   reached it. **Each file is built once** however many times it's imported — its value doesn't
   depend on who imported it, so a build stays linear in the size of the graph instead of
   exponential in its depth. Sharing a fragment is the ordinary reason to have one.
+- **A build won't write a document `tot` can't read back.** The 128-level nesting limit is
+  counted through imports, as though each file were written out where it's imported, so files
+  that are each fine can't stack into something that isn't.
 - `build` refuses a `.tot` file: a document is already built, and reading one as a template
   would report its parens as forms. Extensions are read case-insensitively, since on Windows
   `CONFIG.TOT` and `config.tot` are one file. `--out` won't overwrite the template it's
@@ -222,7 +225,8 @@ Things worth knowing:
   to recover either from. A parameter set twice is refused rather than resolved, the way a
   duplicate key is.
 - **`tot check` reads templates**, and reading one checks its forms — unknown head, wrong
-  argument count, computed `param` name or `import` path. `--strict` applies its one lint too;
+  argument count, computed `param` name or `import` path, a written-down `get` path that isn't
+  a path. `--strict` applies its one lint too;
   the parity hazard is the language's, and a form is one more value that can land on the wrong
   line. **`--schema` against a template is refused**: a schema says what shape a *document* has,
   and `(param "x")` could be anything until it's built. Build first —
@@ -253,7 +257,8 @@ anywhere else. Base members keep their position; new ones append.
 
 An overlay's `null` sets the member to null, because null is a real value here. `--null=delete`
 removes it instead, which is how a layer takes something away — nested, so `a {b null}` deletes
-`a.b`. A `null` at the root or inside an array is data either way.
+`a.b`, and it means that whatever the base has at `a`: an object, something else, or nothing.
+A `null` at the root or inside an array is data either way.
 
 One bad layer ends the run (there's a single output, and a partial merge is worse than none),
 and comments don't survive, the same way they don't through `from`.
@@ -313,7 +318,7 @@ Check `.tot` files out with LF, as [.gitattributes](.gitattributes) in this repo
 | | |
 |---|---|
 | JSON | Lossless both ways. Comments dropped on the way out. |
-| YAML | In: aliases resolved and inlined; tags, non-string keys, and multi-document streams rejected. Out: loses nothing but float spellings, which normalize (`1.00` → `1.0`). |
+| YAML | In: aliases resolved and inlined, merge keys (`<<`) applied; tags, non-string keys, and multi-document streams rejected. Out: loses nothing but float spellings, which normalize (`1.00` → `1.0`). A string that any version of YAML would read as something else — `yes`, `NO`, `on`, `1_000`, `2024-01-01` — is quoted. |
 | TOML | In: datetimes become strings. Out: nulls dropped (`--null=error` refuses instead), root must be an object, sub-tables hoisted below plain values because TOML's syntax demands it. |
 
 ## Library

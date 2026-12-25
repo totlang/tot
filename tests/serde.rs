@@ -402,3 +402,61 @@ fn a_serialization_error_names_the_value_too() {
     .unwrap_err();
     assert_eq!(e.path().as_deref(), Some("metrics.rate"));
 }
+
+/// A newtype around a key type is the ordinary way to give an id a type of its own. It is
+/// written as the key it wraps, so it has to read back as one.
+#[test]
+fn newtype_map_keys_round_trip() {
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+    struct Id(u32);
+
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+    struct Name(String);
+
+    let by_id = BTreeMap::from([(Id(1), 2u8), (Id(30), 4)]);
+    assert_eq!(tot::to_string(&by_id).unwrap(), "1 2\n30 4\n");
+    assert_eq!(round_trip(&by_id), by_id);
+
+    let by_name = BTreeMap::from([(Name("a".to_string()), 2u8)]);
+    assert_eq!(tot::to_string(&by_name).unwrap(), "a 2\n");
+    assert_eq!(round_trip(&by_name), by_name);
+
+    // A key that is not what the wrapped type wants is still a type error, not a panic.
+    assert!(tot::from_str::<BTreeMap<Id, u8>>("abc 1").is_err());
+}
+
+/// Text that `from_str` would refuse is not something `to_string` should hand back.
+#[test]
+fn a_structure_too_deep_to_read_back_is_not_written() {
+    let nest =
+        |levels: usize| (0..levels).fold(Value::Bool(true), |inner, _| Value::Array(vec![inner]));
+
+    let text = tot::to_string(&nest(128)).expect("at the limit");
+    assert_eq!(tot::from_str::<Value>(&text).unwrap(), nest(128));
+
+    let error = tot::to_string(&nest(129)).expect_err("one too many");
+    assert!(
+        error.message().contains("maximum nesting depth of 128"),
+        "{error}"
+    );
+}
+
+/// A machine float takes the shortest spelling that reads back as itself, exponent included.
+#[test]
+fn a_float_far_from_one_is_written_with_an_exponent() {
+    assert_eq!(tot::to_string(&1e300f64).unwrap(), "1e300\n");
+    assert_eq!(tot::to_string(&1.5e-7f64).unwrap(), "1.5e-7\n");
+    assert_eq!(tot::to_string(&1.0f64).unwrap(), "1.0\n");
+    assert_eq!(tot::to_string(&-0.0f64).unwrap(), "-0.0\n");
+    assert_eq!(tot::to_string(&0.1f32).unwrap(), "0.1\n");
+    for float in [
+        1e300,
+        1.5e-7,
+        1e21,
+        123456789.125,
+        f64::MIN_POSITIVE,
+        f64::MAX,
+    ] {
+        assert_eq!(round_trip(&float), float);
+    }
+}

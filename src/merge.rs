@@ -11,7 +11,8 @@ pub enum Nulls {
     /// Set the member to `null`, which is an ordinary value in tot like any other.
     #[default]
     Set,
-    /// Remove the member from the base instead, so an overlay can take something away.
+    /// Remove the member instead, so an overlay can take something away. It ends up absent
+    /// whatever the base had in that place, an object to merge into or not.
     Delete,
 }
 
@@ -69,11 +70,38 @@ pub fn merge_into(base: &mut Value, overlay: Value, nulls: Nulls) {
                 match base.get_mut(&key) {
                     Some(slot) => merge_into(slot, value, nulls),
                     None => {
-                        base.insert(key, value);
+                        base.insert(key, landed(value, nulls));
                     }
                 }
             }
         }
-        (base, overlay) => *base = overlay,
+        (base, overlay) => *base = landed(overlay, nulls),
+    }
+}
+
+/// An overlay value on its way to a place with nothing to merge it into.
+///
+/// Under [`Nulls::Delete`] a `null` member means *this is not here*, and that has to hold
+/// whether or not the base had an object in the same place. Otherwise `a {gone null keep 2}`
+/// drops `gone` over a base that has an `a` object and writes it out as a literal `null` over
+/// one that does not, so what a layer means would depend on what happened to be under it.
+/// Stripping here is merging the object into an empty one, which is the same rule applied to
+/// the case with no base.
+///
+/// A value that is itself `null` is left alone: the member-level check above has already taken
+/// the ones that delete, and what reaches here is a root, which has nothing to be removed from.
+/// Arrays are values, so a `null` inside one is data and stays.
+fn landed(value: Value, nulls: Nulls) -> Value {
+    match (nulls, value) {
+        (Nulls::Delete, Value::Object(members)) => {
+            let mut kept = Map::new();
+            for (key, member) in members {
+                if !matches!(member, Value::Null) {
+                    kept.insert(key, landed(member, nulls));
+                }
+            }
+            Value::Object(kept)
+        }
+        (_, value) => value,
     }
 }

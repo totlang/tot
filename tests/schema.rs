@@ -391,3 +391,44 @@ fn a_missing_member_at_the_root_has_no_caret() {
     assert_eq!(found[0].span, None);
     assert_eq!(found[0].render(document), "error: missing member `port`\n");
 }
+
+/// An array element has no key of its own to point at, so a violation inside one points at
+/// the member holding the array, which is the line a reader has to go to anyway.
+#[test]
+fn a_violation_in_an_array_points_at_the_member_holding_it() {
+    let document = "name \"svc\"\nlisten {\n  ports [80 \"x\"]\n}\n";
+    let found = Schema::parse(r#"name "string"  listen {ports ["int"]}"#)
+        .unwrap()
+        .check(document)
+        .unwrap();
+
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        found[0].to_string(),
+        "expected int, found a string at `listen.ports[1]`"
+    );
+    let span = found[0].span.expect("the member it is inside");
+    assert_eq!(&document[span.start..span.end], "ports");
+
+    // An object inside the array still points at its own key.
+    let document = "rules [\n  {port 1}\n  {port \"x\"}\n]\n";
+    let found = Schema::parse(r#"rules [{port "int"}]"#)
+        .unwrap()
+        .check(document)
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    let rendered = found[0].render(document);
+    assert!(rendered.contains("3:4"), "{rendered}");
+}
+
+/// The same for a schema that is wrong inside an array: the caret used to land on the first
+/// byte of the file, under whatever happened to be there.
+#[test]
+fn a_schema_error_in_an_array_carries_a_caret_too() {
+    let schema = "name \"string\"\nlisten {\n  regions [\"strng\"]\n}\n";
+    let e = Schema::parse(schema).expect_err("should not compile");
+
+    assert_eq!(e.line_col(schema), (3, 3));
+    assert_eq!(&schema[e.span.start..e.span.end], "regions");
+    assert!(e.message.contains("`strng` is not a type"), "{e}");
+}

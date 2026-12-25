@@ -82,7 +82,16 @@ pub fn name(path: &Path) -> String {
     trim_verbatim(&relative.as_deref().unwrap_or(&full).to_string_lossy())
 }
 
+/// Takes off the verbatim prefix Windows canonicalization puts on.
+///
+/// A drive path loses `\\?\` and is a path again. A network path is `\\?\UNC\host\share\…`,
+/// and losing only the `\\?\` leaves `UNC\host\share\…` — a *relative* path, into a directory
+/// called `UNC` that does not exist. This name is what further imports resolve against, so a
+/// template on a share could not import anything. Its ordinary spelling is `\\host\share\…`.
 fn trim_verbatim(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
     path.strip_prefix(r"\\?\").unwrap_or(path).to_string()
 }
 

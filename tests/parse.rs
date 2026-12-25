@@ -535,3 +535,54 @@ fn key_order_is_preserved() {
         Some("x")
     );
 }
+
+/// The caret is brought under the span by repeating the line's own tabs. A space standing in
+/// for a tab lands it short by however wide the terminal draws one.
+#[test]
+fn a_caret_lines_up_on_a_tab_indented_line() {
+    let src = "a {\n\t\tb curly\n}\n";
+    let e = tot::parse(src).unwrap_err();
+    assert_eq!(e.line_col(src), (2, 5));
+
+    let rendered = e.render(src);
+    assert!(rendered.contains("2 | \t\tb curly\n"), "{rendered:?}");
+    assert!(rendered.contains("  | \t\t  ^^^^^"), "{rendered:?}");
+}
+
+/// Where a diagnostic falls is found by searching for line breaks, not by walking lines, and
+/// the answer has to be the same one: the right line, without its terminator, on any line of
+/// a file that ends with or without a break.
+#[test]
+fn the_offending_line_is_found_anywhere_in_a_file() {
+    for ending in ["\n", "\r\n"] {
+        for (bad_line, total) in [(1usize, 1usize), (1, 3), (2, 3), (3, 3), (500, 500)] {
+            for terminated in [true, false] {
+                let lines: Vec<String> = (1..=total)
+                    .map(|n| match n == bad_line {
+                        true => format!("key{n} curly"),
+                        false => format!("key{n} {n}"),
+                    })
+                    .collect();
+                let mut src = lines.join(ending);
+                if terminated {
+                    src.push_str(ending);
+                }
+
+                let e = tot::parse(&src).unwrap_err();
+                let col = format!("key{bad_line} ").len() + 1;
+                assert_eq!(e.line_col(&src), (bad_line, col), "{src:?}");
+
+                let rendered = e.render(&src);
+                assert!(!rendered.contains('\r'), "{rendered:?}");
+                assert!(
+                    rendered.contains(&format!("{bad_line} | key{bad_line} curly\n")),
+                    "{rendered:?}"
+                );
+                assert!(
+                    rendered.contains(&format!("--> {bad_line}:{col}\n")),
+                    "{rendered:?}"
+                );
+            }
+        }
+    }
+}

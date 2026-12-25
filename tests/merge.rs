@@ -140,3 +140,35 @@ fn merge_into_changes_the_base_in_place() {
     let text = tot::format_value(&base);
     assert_eq!(parse(&text).unwrap(), base);
 }
+
+/// What a layer means must not depend on what is under it. `a {gone null}` says `a.gone` is
+/// not there, and that holds whether the base has an object at `a`, something else, or nothing.
+#[test]
+fn a_null_deletes_whatever_the_base_had_there() {
+    let overlay = "a {gone null keep 2}";
+
+    // An object to merge into.
+    assert_eq!(delete(&["a {x 1}", overlay]), r#"{"a":{"x":1,"keep":2}}"#);
+    // Nothing there at all.
+    assert_eq!(delete(&["b 1", overlay]), r#"{"b":1,"a":{"keep":2}}"#);
+    // Something of another kind, which the overlay replaces.
+    assert_eq!(delete(&["a 5", overlay]), r#"{"a":{"keep":2}}"#);
+    // All the way down, and an object left with nothing in it is still an object.
+    assert_eq!(
+        delete(&["b 1", "a {c {d null e {f null}}}"]),
+        r#"{"b":1,"a":{"c":{"e":{}}}}"#
+    );
+    // A root object over a root that is not one.
+    assert_eq!(delete(&["[1]", "gone null keep 2"]), r#"{"keep":2}"#);
+
+    // Under the default policy a null is a value everywhere, as before.
+    assert_eq!(
+        set(&["b 1", overlay]),
+        r#"{"b":1,"a":{"gone":null,"keep":2}}"#
+    );
+    // And an array is one value under either: nothing inside it is a deletion.
+    assert_eq!(
+        delete(&["b 1", "a {list [null {x null}]}"]),
+        r#"{"b":1,"a":{"list":[null,{"x":null}]}}"#
+    );
+}

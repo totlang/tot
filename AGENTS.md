@@ -103,6 +103,12 @@ on Windows name the files.
   against its key, never as an unexpected EOF. A location in a message is a real `tot get`
   path.
 - **Key order is preserved** through parsing, merging, setting, and every conversion.
+- **What tot writes, tot can read back.** The parser stops at `MAX_DEPTH`, so anything that puts
+  one value inside another asks `nesting` in `src/value.rs` first: `Path::set`, a template
+  build, `serde::to_string`. A new way to build a deeper value checks the same way.
+- **YAML is written by `src/yaml.rs`, not by the YAML crate.** A string is left bare only when
+  no version of YAML could read it as anything else, and the crate's own emitter only knows
+  YAML 1.2. Do not route output back through it.
 - **Exit codes are a contract:** `0` ok, `1` the input did not answer the request, `2` the
   invocation or the filesystem was wrong.
 - **Canonical output is LF with no byte-order mark.** [.gitattributes](.gitattributes) pins

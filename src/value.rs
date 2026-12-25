@@ -117,6 +117,38 @@ impl Value {
     }
 }
 
+/// How many collections deep `value` goes: 0 for a scalar, 1 for an empty array or object.
+///
+/// This is the number of brackets the deepest part of it needs when it is written somewhere
+/// other than the root, which is what the parser's depth limit counts. Everything that puts a
+/// value inside another one — `set`, a template build, the serializer — asks this, so that a
+/// document tot writes is one tot can read back.
+///
+/// A loop rather than a recursion because its whole purpose is to meet a value that is too
+/// deep before anything recursive does.
+pub(crate) fn nesting(value: &Value) -> usize {
+    // Most values asked about are scalars, which should not cost a work list.
+    if !matches!(value, Value::Array(_) | Value::Object(_)) {
+        return 0;
+    }
+    let mut deepest = 0;
+    let mut pending = vec![(value, 0usize)];
+    while let Some((value, depth)) = pending.pop() {
+        match value {
+            Value::Array(items) => {
+                deepest = deepest.max(depth + 1);
+                pending.extend(items.iter().map(|item| (item, depth + 1)));
+            }
+            Value::Object(map) => {
+                deepest = deepest.max(depth + 1);
+                pending.extend(map.iter().map(|(_, member)| (member, depth + 1)));
+            }
+            _ => {}
+        }
+    }
+    deepest
+}
+
 /// An integer, stored as its original lexeme.
 ///
 /// Keeping the text means values outside `i64` — `u64` snowflake ids, bignums that arrived in
@@ -204,10 +236,18 @@ impl Float {
 
     /// Build from a machine float. Returns `None` for infinities and NaN, which tot has no
     /// way to write.
+    ///
+    /// The spelling is the shortest one that reads back as the same float, with an exponent
+    /// once the number is far enough from 1 to want one: `1e300`, not a `1` followed by three
+    /// hundred zeros. `{:?}` is what chooses that, and it always writes a `.` or an exponent,
+    /// so `1.0f64` cannot come out as the integer `1`. `{}` does neither.
+    ///
+    /// ```
+    /// assert_eq!(tot::Float::from_f64(1.0).unwrap().as_str(), "1.0");
+    /// assert_eq!(tot::Float::from_f64(1e300).unwrap().as_str(), "1e300");
+    /// ```
     pub fn from_f64(value: f64) -> Option<Self> {
-        value
-            .is_finite()
-            .then(|| Float::from_text(value.to_string()))
+        value.is_finite().then(|| Float(format!("{value:?}")))
     }
 
     /// Build from a single-precision float. Returns `None` for infinities and NaN.
@@ -215,18 +255,7 @@ impl Float {
     /// Goes through the `f32`'s own shortest spelling, so `0.1f32` stays `0.1` rather than
     /// becoming the `0.10000000149011612` that widening it to `f64` would produce.
     pub fn from_f32(value: f32) -> Option<Self> {
-        value
-            .is_finite()
-            .then(|| Float::from_text(value.to_string()))
-    }
-
-    /// A finite float's text, made into a float lexeme: `1.0f64` renders as `1`, which would
-    /// come back as an integer.
-    fn from_text(mut text: String) -> Self {
-        if !text.contains(['.', 'e', 'E']) {
-            text.push_str(".0");
-        }
-        Float(text)
+        value.is_finite().then(|| Float(format!("{value:?}")))
     }
 
     /// The float exactly as it was written, which may be a form JSON does not accept

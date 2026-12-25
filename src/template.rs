@@ -59,17 +59,24 @@
 //! assert_eq!(tot::format_value(&built), "replicas 5\n");
 //! ```
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use crate::error::{Error, Span};
 use crate::lex::{Dialect, Token, TokenKind, tokenize};
 use crate::parse::{MAX_DEPTH, bad_value, literal, lone_bareword, missing_value};
 use crate::path::{Path, kind};
-use crate::value::{Map, Value};
+use crate::value::{Map, Value, nesting};
 
 /// How deep imports may nest. A cycle is caught by name and reported as one; this is the
 /// backstop for a chain that is merely absurd.
 const MAX_IMPORTS: usize = 32;
+
+/// How many members an object may have before a duplicate key is looked for in a set rather
+/// than by scanning the ones already read. Below this the scan is faster and allocates
+/// nothing; above it the scan is quadratic, and a generated template has tens of thousands.
+const SCANNED_MEMBERS: usize = 16;
 
 // --- the tree ---------------------------------------------------------------------------------
 
@@ -105,6 +112,10 @@ enum Kind {
 struct Form {
     head: Head,
     args: Vec<Node>,
+    /// A `get`'s path, when it was written down rather than computed. Parsing it with the
+    /// template is what makes a malformed one a parse error, and what keeps a `get` in a
+    /// `map`'s body from parsing the same text once per element.
+    path: Option<Path>,
 }
 
 /// Every form, named once, so that no diagnostic listing them can drift from the set.
@@ -209,17 +220,8 @@ impl Template {
 
     /// Parse a template, naming the file it came from for diagnostics.
     pub fn parse_named(src: &str, name: &str) -> Result<Template, Error> {
-        let tokens = tokenize(src, Dialect::Template)?;
-        let root = Parser {
-            src,
-            tokens: &tokens,
-            pos: 0,
-            depth: 0,
-            in_body: false,
-        }
-        .document()?;
         Ok(Template {
-            root,
+            root: parse_root(src)?,
             name: name.to_string(),
             source: src.to_string(),
         })
@@ -234,6 +236,20 @@ impl Template {
     pub fn is_data(&self) -> bool {
         matches!(self.root.kind, Kind::Literal(_))
     }
+}
+
+/// The tree of a template, without the name and the copy of the source a [`Template`] carries.
+/// An import already holds both for the file it is reading.
+fn parse_root(src: &str) -> Result<Node, Error> {
+    let tokens = tokenize(src, Dialect::Template)?;
+    Parser {
+        src,
+        tokens: &tokens,
+        pos: 0,
+        depth: 0,
+        in_body: false,
+    }
+    .document()
 }
 
 /// Checks that an already-tokenized template is well formed, for a caller that walks the same
@@ -330,6 +346,8 @@ impl<'a> Parser<'a, '_> {
 
     fn members(&mut self, open: Option<Span>) -> Result<Vec<(String, Node)>, Error> {
         let mut members: Vec<(String, Node)> = Vec::new();
+        // The keys read so far, once there are too many to scan for each new one.
+        let mut seen: Option<HashSet<String>> = None;
         loop {
             match self.tokens.get(self.pos) {
                 None => {
@@ -380,11 +398,18 @@ impl<'a> Parser<'a, '_> {
             }
 
             let value = self.value()?;
-            if members.iter().any(|(name, _)| *name == key) {
+            let duplicate = match &mut seen {
+                Some(seen) => !seen.insert(key.clone()),
+                None => members.iter().any(|(name, _)| *name == key),
+            };
+            if duplicate {
                 return Err(Error::new(key_span, format!("duplicate key `{key}`"))
                     .with_help("tot rejects duplicate keys rather than picking a winner"));
             }
             members.push((key, value));
+            if seen.is_none() && members.len() > SCANNED_MEMBERS {
+                seen = Some(members.iter().map(|(name, _)| name.clone()).collect());
+            }
         }
     }
 
@@ -582,8 +607,22 @@ impl<'a> Parser<'a, '_> {
             )));
         }
 
+        // A path may be computed, which is the ordinary reason to want `get`. One that was
+        // written down is as checkable as any other literal, though, and waiting for a build
+        // to say it is malformed would leave `tot check` passing a template that cannot build.
+        let path = match (head, args.first()) {
+            (Head::Get, Some(first)) => match &first.kind {
+                Kind::Literal(Value::String(text)) => {
+                    Some(Path::parse(text).map_err(|error| not_a_path(first.span, text, error))?)
+                }
+                Kind::Literal(other) => return Err(not_a_string(first.span, other)),
+                _ => None,
+            },
+            _ => None,
+        };
+
         Ok(Node {
-            kind: Kind::Form(Form { head, args }),
+            kind: Kind::Form(Form { head, args, path }),
             span,
         })
     }
@@ -644,6 +683,21 @@ impl Node {
             _ => unreachable!("checked before collapsing"),
         }
     }
+}
+
+/// A `get` whose path is not a path. Parsing and building both report it, in the same words.
+fn not_a_path(span: Span, text: &str, mut error: Error) -> Error {
+    error.message = format!("`{text}` is not a path: {}", error.message);
+    at(span, error)
+}
+
+/// A `get` whose path is some other kind of value.
+fn not_a_string(span: Span, found: &Value) -> Error {
+    Error::new(
+        span,
+        format!("a path is a string, but this is {}", kind(found)),
+    )
+    .with_help("a path names one value, like `listen.port` or `regions[0]`")
 }
 
 fn arity(least: usize, most: Option<usize>) -> String {
@@ -817,25 +871,48 @@ impl Template {
     }
 
     /// Build this template, resolving imports through `imports`.
+    ///
+    /// **What a build writes can be read back.** A document may nest 128 deep, and one file
+    /// can never exceed that because the parser stops it; several can, each stacking its own
+    /// depth on the place it was imported. So nesting is counted through imports, as though
+    /// each file were written out where it is imported, and a build that would pass the limit
+    /// fails rather than writing a document `tot` would then refuse to read. The values that a
+    /// parameter or `(it)` puts in are counted the same way.
     pub fn build<I: Imports>(&self, params: &Params, imports: &mut I) -> Result<Value, BuildError> {
         let mut build = Build {
             params,
             imports,
             stack: vec![Frame {
-                name: self.name.clone(),
-                source: self.source.clone(),
+                name: Rc::from(self.name.as_str()),
+                source: Rc::from(self.source.as_str()),
             }],
             done: HashMap::new(),
+            resolved: HashMap::new(),
             elements: Vec::new(),
+            depth: 0,
+            high: 0,
+            at_root: true,
         };
         build.node(&self.root)
     }
 }
 
 /// One file being evaluated.
+///
+/// Shared rather than owned because a failure copies both into its report, and an import reads
+/// its source while the frame holding it stays on the stack.
 struct Frame {
-    name: String,
-    source: String,
+    name: Rc<str>,
+    source: Rc<str>,
+}
+
+/// What a file built to.
+struct Built {
+    value: Rc<Value>,
+    /// How far below the place it was imported the file's own nesting went. A second import of
+    /// it lands somewhere else, possibly deeper, and has to be held to the same limit without
+    /// building the file again to find out.
+    reach: usize,
 }
 
 struct Build<'a, I: Imports> {
@@ -844,7 +921,17 @@ struct Build<'a, I: Imports> {
     /// The files currently open, for cycle detection and for the chain in a diagnostic.
     stack: Vec<Frame>,
     /// What each file already built to, by the name its importer gave it.
-    done: HashMap<String, Value>,
+    ///
+    /// The values are shared, so that reading one — the usual `(get key (import "table.tot"))`
+    /// — does not copy the whole file to take one member out of it.
+    done: HashMap<String, Built>,
+    /// The name each import resolved to, by the file it was written in and then by the path as
+    /// written.
+    ///
+    /// Only the importer can say which file a path names, and asking it means reading the file.
+    /// An `(import …)` in a `map`'s body is evaluated once per element, so without this a build
+    /// read the same file from disk for every element only to find it in `done` afterwards.
+    resolved: HashMap<Rc<str>, HashMap<String, String>>,
     /// The element each open `(map …)` is on, innermost last, which is what `(it)` reads.
     ///
     /// A `map` may not appear in another's body, so within one file this is never deeper than
@@ -852,6 +939,40 @@ struct Build<'a, I: Imports> {
     /// body that evaluates a file with a `map` of its own — whose `(it)` is its own element,
     /// since the imported file was parsed on its own and cannot see this one's.
     elements: Vec<Value>,
+    /// How many brackets and forms enclose the position being built, through every import.
+    depth: usize,
+    /// The deepest `depth` has reached, which is how an import learns its file's reach.
+    high: usize,
+    /// Whether what is being built is the document itself rather than something inside it.
+    ///
+    /// An object there is written without braces, so it is the one collection that costs no
+    /// depth, here as in the parser. It stays true through an `(import …)` standing at the
+    /// root, since that file's value *is* the document, and ends at the first bracket or form
+    /// anything is evaluated inside.
+    at_root: bool,
+}
+
+/// A value a form reads from without keeping.
+///
+/// `get` takes one member out of its argument, so it wants to look rather than to own: a
+/// literal is already in the template and an import is already in the cache, and copying
+/// either to throw the copy away is what made a lookup cost the size of the table.
+enum Held<'n> {
+    Written(&'n Value),
+    Shared(Rc<Value>),
+    Built(Value),
+}
+
+impl std::ops::Deref for Held<'_> {
+    type Target = Value;
+
+    fn deref(&self) -> &Value {
+        match self {
+            Held::Written(value) => value,
+            Held::Shared(value) => value,
+            Held::Built(value) => value,
+        }
+    }
 }
 
 impl<I: Imports> Build<'_, I> {
@@ -860,56 +981,149 @@ impl<I: Imports> Build<'_, I> {
         let top = self.stack.last().expect("a frame is open while evaluating");
         BuildError(Box::new(Failure {
             error,
-            file: top.name.clone(),
-            text: top.source.clone(),
+            file: top.name.to_string(),
+            text: top.source.to_string(),
             chain: self.stack[..self.stack.len() - 1]
                 .iter()
-                .map(|frame| frame.name.clone())
+                .map(|frame| frame.name.to_string())
                 .collect(),
         }))
     }
 
+    /// Checks that something `levels` deep fits at the position being built.
+    fn holds(&mut self, levels: usize, span: Span) -> Result<(), BuildError> {
+        let reached = self.depth + levels;
+        if reached > MAX_DEPTH {
+            return Err(self.fail(
+                Error::new(
+                    span,
+                    format!("maximum nesting depth of {MAX_DEPTH} exceeded"),
+                )
+                .with_help(
+                    "a build counts nesting through its imports, as though each file were \
+                     written out where it is imported, because the document it writes has to \
+                     be one tot can read back",
+                ),
+            ));
+        }
+        self.high = self.high.max(reached);
+        Ok(())
+    }
+
+    /// Steps inside one more bracket or form.
+    fn enter(&mut self, span: Span) -> Result<(), BuildError> {
+        self.holds(1, span)?;
+        self.depth += 1;
+        self.at_root = false;
+        Ok(())
+    }
+
+    /// Checks that a value which already exists fits at the position being built.
+    fn fits(&mut self, value: &Value, span: Span) -> Result<(), BuildError> {
+        let free = usize::from(self.at_root && matches!(value, Value::Object(_)));
+        self.holds(nesting(value) - free, span)
+    }
+
+    /// Evaluates what is inside a form's parens.
+    fn inside(
+        &mut self,
+        span: Span,
+        body: impl FnOnce(&mut Self) -> Result<Value, BuildError>,
+    ) -> Result<Value, BuildError> {
+        self.enter(span)?;
+        let value = body(self);
+        self.depth -= 1;
+        value
+    }
+
+    /// Accounts for a literal's own nesting.
+    ///
+    /// In the file the build started at there is nothing to check: the parser counted that
+    /// literal from the same root this does. In an imported file it counted from that file's
+    /// root, and the file now sits some way down.
+    fn written(&mut self, value: &Value, span: Span) -> Result<(), BuildError> {
+        if self.stack.len() > 1 {
+            self.fits(value, span)?;
+        }
+        Ok(())
+    }
+
     fn node(&mut self, node: &Node) -> Result<Value, BuildError> {
         match &node.kind {
-            Kind::Literal(value) => Ok(value.clone()),
+            Kind::Literal(value) => {
+                self.written(value, node.span)?;
+                Ok(value.clone())
+            }
             Kind::Array(items) => {
+                self.enter(node.span)?;
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
                     out.push(self.node(item)?);
                 }
+                self.depth -= 1;
                 Ok(Value::Array(out))
             }
             Kind::Object(members) => {
-                let mut map = Map::new();
-                for (key, member) in members {
-                    let value = self.node(member)?;
-                    map.insert(key.clone(), value);
+                // The document's own root is written without braces and costs nothing.
+                if std::mem::take(&mut self.at_root) {
+                    return self.members(members);
                 }
-                Ok(Value::Object(map))
+                self.enter(node.span)?;
+                let object = self.members(members);
+                self.depth -= 1;
+                object
             }
             Kind::Form(form) => self.form(form, node.span),
         }
     }
 
+    fn members(&mut self, members: &[(String, Node)]) -> Result<Value, BuildError> {
+        let mut map = Map::new();
+        for (key, member) in members {
+            let value = self.node(member)?;
+            map.insert(key.clone(), value);
+        }
+        Ok(Value::Object(map))
+    }
+
+    /// Evaluates a node for a form that only reads the result.
+    fn held<'n>(&mut self, node: &'n Node) -> Result<Held<'n>, BuildError> {
+        match &node.kind {
+            Kind::Literal(value) => {
+                self.written(value, node.span)?;
+                Ok(Held::Written(value))
+            }
+            Kind::Form(form) if form.head == Head::Import => {
+                self.import(form, node.span).map(Held::Shared)
+            }
+            _ => self.node(node).map(Held::Built),
+        }
+    }
+
+    /// A form's own parens count toward the nesting of whatever is written inside them, the
+    /// way the parser counted them. `import`, `it`, and a `param` that was set have nothing
+    /// inside: each is replaced by a value that already exists, which lands where the form
+    /// stood.
     fn form(&mut self, form: &Form, span: Span) -> Result<Value, BuildError> {
         match form.head {
             Head::Param => self.param(form, span),
-            Head::If => self.conditional(form),
-            Head::Str => self.join(form),
-            Head::Import => self.import(form, span),
-            Head::Get => self.lookup(form),
-            Head::Map => self.each(form),
-            Head::It => Ok(self.element()),
+            Head::If => self.inside(span, |build| build.conditional(form)),
+            Head::Str => self.inside(span, |build| build.join(form)),
+            Head::Import => self.import(form, span).map(|shared| Value::clone(&shared)),
+            Head::Get => self.inside(span, |build| build.lookup(form)),
+            Head::Map => self.inside(span, |build| build.each(form)),
+            Head::It => self.element(span),
         }
     }
 
     fn param(&mut self, form: &Form, span: Span) -> Result<Value, BuildError> {
         let name = literal_string(&form.args[0]);
         if let Some(value) = self.params.get(name) {
+            self.fits(value, span)?;
             return Ok(value.clone());
         }
         match form.args.get(1) {
-            Some(default) => self.node(default),
+            Some(default) => self.inside(span, |build| build.node(default)),
             None => Err(self.fail(
                 Error::new(span, format!("no value for parameter `{name}`"))
                     .with_help(self.params.names()),
@@ -970,22 +1184,43 @@ impl<I: Imports> Build<'_, I> {
         Ok(Value::String(out))
     }
 
-    fn import(&mut self, form: &Form, span: Span) -> Result<Value, BuildError> {
-        let target = literal_string(&form.args[0]).to_string();
-        let from = self
-            .stack
-            .last()
-            .expect("a frame is open while evaluating")
-            .name
-            .clone();
+    /// `(import "file")`: that file's value, shared with every other import of it.
+    fn import(&mut self, form: &Form, span: Span) -> Result<Rc<Value>, BuildError> {
+        let target = literal_string(&form.args[0]);
+        let from = Rc::clone(
+            &self
+                .stack
+                .last()
+                .expect("a frame is open while evaluating")
+                .name,
+        );
+
+        // The same path written in the same file names the same file, so once it has been
+        // built there is nothing to ask the importer. A file still being built is not in
+        // `done`, so this cannot step over a cycle.
+        let known = self
+            .resolved
+            .get(&*from)
+            .and_then(|targets| targets.get(target))
+            .and_then(|name| self.done.get(name));
+        if let Some(built) = known {
+            let (value, reach) = (Rc::clone(&built.value), built.reach);
+            self.holds(reach, span)?;
+            return Ok(value);
+        }
 
         let loaded = self
             .imports
-            .load(&from, &target)
+            .load(&from, target)
             .map_err(|message| self.fail(Error::new(span, message)))?;
+        self.resolved
+            .entry(from)
+            .or_default()
+            .insert(target.to_string(), loaded.name.clone());
 
         // A file's value does not depend on which file imported it — parameters belong to the
-        // build, not to a file — so one that has already been built is that value again.
+        // build, not to a file — so one that has already been built is that value again, even
+        // when a different spelling is what reached it this time.
         //
         // This is what keeps a build linear in the size of the import graph. Without it, a
         // graph that shares a fragment costs time exponential in its depth, and sharing a
@@ -994,9 +1229,12 @@ impl<I: Imports> Build<'_, I> {
         //
         // Nor does a file's value depend on *where* it was imported from. `(it)` is refused in
         // a file that does not open its own `(map …)`, and an import's path is written down, so
-        // nothing about the body a `(import …)` sits inside can reach the file it loads.
-        if let Some(value) = self.done.get(&loaded.name) {
-            return Ok(value.clone());
+        // nothing about the body a `(import …)` sits inside can reach the file it loads. Only
+        // how deep it sits differs, which is what `reach` is kept for.
+        if let Some(built) = self.done.get(&loaded.name) {
+            let (value, reach) = (Rc::clone(&built.value), built.reach);
+            self.holds(reach, span)?;
+            return Ok(value);
         }
 
         if self.stack.len() >= MAX_IMPORTS {
@@ -1011,12 +1249,9 @@ impl<I: Imports> Build<'_, I> {
         if let Some(at) = self
             .stack
             .iter()
-            .position(|frame| frame.name == loaded.name)
+            .position(|frame| *frame.name == *loaded.name)
         {
-            let mut cycle: Vec<&str> = self.stack[at..]
-                .iter()
-                .map(|frame| frame.name.as_str())
-                .collect();
+            let mut cycle: Vec<&str> = self.stack[at..].iter().map(|frame| &*frame.name).collect();
             cycle.push(&loaded.name);
             return Err(self.fail(
                 Error::new(span, format!("importing `{}` is a cycle", loaded.name))
@@ -1024,30 +1259,52 @@ impl<I: Imports> Build<'_, I> {
             ));
         }
 
-        let name = loaded.name.clone();
+        let Loaded {
+            name,
+            source,
+            dialect,
+        } = loaded;
         self.stack.push(Frame {
-            name: loaded.name,
-            source: loaded.source,
+            name: Rc::from(name.as_str()),
+            source: Rc::from(source),
         });
-        let result = self.imported(loaded.dialect);
+        // The file is built where the form stands, as though it had been written there, and
+        // how far past that its nesting goes is measured from here.
+        let outer = std::mem::replace(&mut self.high, self.depth);
+        let result = self.imported(dialect);
         self.stack.pop();
-
         let value = result?;
-        self.done.insert(name, value.clone());
+
+        // A template counted its own nesting as it was built. A document was read by the
+        // parser, which counted from that file's root and knows nothing of where it landed —
+        // so this is reported against the import, in the file that wrote it.
+        if matches!(dialect, Dialect::Data) {
+            self.fits(&value, span)?;
+        }
+        let reach = self.high - self.depth;
+        self.high = self.high.max(outer);
+
+        let value = Rc::new(value);
+        self.done.insert(
+            name,
+            Built {
+                value: Rc::clone(&value),
+                reach,
+            },
+        );
         Ok(value)
     }
 
     /// Reads whatever the importer just handed us, in the dialect it named.
     fn imported(&mut self, dialect: Dialect) -> Result<Value, BuildError> {
-        let frame = self.stack.last().expect("just pushed");
-        let (name, source) = (frame.name.clone(), frame.source.clone());
+        let source = Rc::clone(&self.stack.last().expect("just pushed").source);
         match dialect {
             // A `.tot` file is data, and reading it is the ordinary parser. This is the whole
             // reason importing one costs nothing: there is no evaluation to do.
             Dialect::Data => crate::parse(&source).map_err(|e| self.fail(e)),
             Dialect::Template => {
-                let template = Template::parse_named(&source, &name).map_err(|e| self.fail(e))?;
-                self.node(&template.root)
+                let root = parse_root(&source).map_err(|e| self.fail(e))?;
+                self.node(&root)
             }
         }
     }
@@ -1060,36 +1317,37 @@ impl<I: Imports> Build<'_, I> {
     /// the order its members happen to be evaluated in, and would let a document refer to
     /// itself. Handing `get` the value makes it an ordinary function of its arguments.
     ///
-    /// The path is computed rather than written down, unlike a `param`'s name and an `import`'s
-    /// path. Those two are static because they are the build's *inputs*, and a reader should be
-    /// able to see what a template needs without running it. A path is not an input, and
-    /// selecting by parameter — `(get (param "env") (import "environments.tot"))` — is the
-    /// ordinary reason to want one.
+    /// The path may be computed, unlike a `param`'s name and an `import`'s path. Those two are
+    /// static because they are the build's *inputs*, and a reader should be able to see what a
+    /// template needs without running it. A path is not an input, and selecting by parameter —
+    /// `(get (param "env") (import "environments.tot"))` — is the ordinary reason to want one.
     fn lookup(&mut self, form: &Form) -> Result<Value, BuildError> {
-        let spelling = self.node(&form.args[0])?;
-        let Value::String(text) = spelling else {
-            return Err(self.fail(
-                Error::new(
-                    form.args[0].span,
-                    format!("a path is a string, but this is {}", kind(&spelling)),
-                )
-                .with_help("a path names one value, like `listen.port` or `regions[0]`"),
-            ));
+        let asked = form.args[0].span;
+        let path = match &form.path {
+            Some(path) => Cow::Borrowed(path),
+            None => {
+                let spelling = self.node(&form.args[0])?;
+                let Value::String(text) = spelling else {
+                    return Err(self.fail(not_a_string(asked, &spelling)));
+                };
+                let path = Path::parse(&text)
+                    .map_err(|error| self.fail(not_a_path(asked, &text, error)))?;
+                Cow::Owned(path)
+            }
         };
-        let path = Path::parse(&text).map_err(|mut e| {
-            e.message = format!("`{text}` is not a path: {}", e.message);
-            self.fail(at(form.args[0].span, e))
-        })?;
 
-        let target = self.node(&form.args[1])?;
+        let target = self.held(&form.args[1])?;
 
         // A default answers "there is nothing there" and only that. A step that ran into the
         // wrong *kind* of value is the document being shaped differently than this template
         // expects, which is a template bug — defaulting past it would hide the one thing a
         // build is for.
+        //
+        // What is found needs no depth check of its own: it is part of `target`, which was
+        // held to the limit one level further in than the place this lands.
         let found = path
             .find(&target)
-            .map_err(|wrong| self.fail(at(form.args[0].span, wrong)))?;
+            .map_err(|wrong| self.fail(at(asked, wrong)))?;
         match (found, form.args.get(2)) {
             (Some(value), _) => Ok(value.clone()),
             // Evaluated only on a miss, the way a `param`'s default is evaluated only when the
@@ -1097,7 +1355,7 @@ impl<I: Imports> Build<'_, I> {
             (None, Some(default)) => self.node(default),
             (None, None) => {
                 let miss = path.get(&target).expect_err("`find` found nothing here");
-                Err(self.fail(at(form.args[0].span, miss)))
+                Err(self.fail(at(asked, miss)))
             }
         }
     }
@@ -1128,11 +1386,17 @@ impl<I: Imports> Build<'_, I> {
     }
 
     /// `(it)`: the element the innermost open `map` is on.
-    fn element(&self) -> Value {
-        self.elements
+    ///
+    /// The element was within the limit where the list stood, but a body can set it down
+    /// further in than that, so it is measured again here.
+    fn element(&mut self, span: Span) -> Result<Value, BuildError> {
+        let element = self
+            .elements
             .last()
             .cloned()
-            .expect("`it` outside a map's body is refused when the form is parsed")
+            .expect("`it` outside a map's body is refused when the form is parsed");
+        self.fits(&element, span)?;
+        Ok(element)
     }
 }
 

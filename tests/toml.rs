@@ -131,3 +131,16 @@ fn non_finite_floats_are_refused() {
     let error = toml::from_str("a = nan\n").unwrap_err();
     assert_eq!(error.message, "a: tot cannot write the float `NaN`");
 }
+
+/// A float read from another format is spelled the short way, with an exponent when it is far
+/// from 1 — not as a digit followed by three hundred zeros.
+#[test]
+fn a_large_float_is_read_with_an_exponent() {
+    let value = toml::from_str("big = 1e300\nsmall = 1.5e-7\none = 1.0\n")
+        .unwrap()
+        .value;
+    assert_eq!(
+        tot::format_value(&value),
+        "big 1e300\nsmall 1.5e-7\none 1.0\n"
+    );
+}

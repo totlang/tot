@@ -258,13 +258,32 @@ in order of importance:
 |---|---|---|
 | JSON → tot | lossless, total | no-op read; duplicate keys become an error |
 | tot → JSON | lossless, total | comments dropped; `1.` and `.1` normalized |
-| YAML → tot | lossy | anchors/aliases resolved & inlined; tags, non-string keys, dates, multi-document streams unsupported |
-| tot → YAML | lossless, total | emitted with explicit quoting |
+| YAML → tot | lossy | anchors/aliases resolved & inlined, merge keys (`<<`) applied; tags, non-string keys, dates, multi-document streams unsupported |
+| tot → YAML | lossless, total | a string is quoted unless no version of YAML could read it as anything else (below) |
 | TOML → tot | lossy | datetimes become strings (reported on stderr); integers and floats map 1:1 |
 | tot → TOML | lossy | root must be an object; `null` omitted (below); sub-tables hoisted below plain values, since TOML's syntax requires it |
 
 "Mostly compatible" with YAML/TOML in the honest direction: tot's model is the intersection,
 so anything that survives a round trip through tot is portable to all three.
+
+**What a YAML string means depends on who reads it**, which is why tot writes YAML itself
+rather than handing the value to a YAML library's emitter. YAML 1.1 reads a bare `yes`, `no`,
+`on`, `off`, `y`, or `n` as a boolean, `1_000` and `1:30` as integers, and `2024-01-01` as a
+date; YAML 1.2 reads every one of them as a string, and an emitter written for 1.2 leaves them
+bare. Most readers in use are still 1.1, so `country "NO"` written that way arrives as `false`.
+A string — a key as much as a value — is written bare only when it begins with a letter, `_`,
+or `/`, holds nothing but letters, digits, `_ . / - + @`, single spaces, and a `:` that no
+space follows, and is not one of those words in any case. Everything else is double-quoted,
+or written as a literal block when it has lines. Quoting too much costs two characters;
+quoting too little changes the document. For the same reason a float with an exponent is
+written with a `.` and a signed exponent (`1.0e+300`), the only form YAML 1.1 calls a float.
+
+On the way in, `<<: *base` is applied as the merge it is: the mapping's own members first, in
+the order written, then whatever the merge brings that it does not already have. Resolving
+the alias and keeping `<<` as a member would be a document no YAML tool agrees with. A `<<`
+that names anything but a mapping or a list of them is refused. The cost is that a key
+literally spelled `"<<"` cannot be told from a merge, since the parser does not say which was
+quoted.
 
 Splitting numbers costs nothing on the JSON side — JSON draws no such distinction, so an
 integer emits as `1` and a float as `1.0`, and reading that back recovers the same types. It
@@ -485,7 +504,16 @@ are all the same in both, because they are the same code.
     one is the first import's value. This is what keeps a build linear in the size of the graph
     rather than exponential in its depth, and sharing a fragment is the ordinary reason to have
     one. (A document that *contains* a shared fragment several times is still that large; what
-    is shared is the work, not the result.)
+    is shared is the work, not the result.) The importer is asked for a file once as well: an
+    `(import …)` in a `map`'s body is evaluated per element and read from disk a single time.
+  - **Nesting is counted through imports.** A document may nest 128 deep, and one file cannot
+    exceed that because the parser stops it. Several can, each stacking its own depth on the
+    place it was imported, so a build counts brackets and forms as though every file were
+    written out where it is imported, along with the values a parameter or `(it)` sets down.
+    Past the limit it fails, against the form that went over, rather than writing a document
+    `tot` would then refuse to read. Only the document's own root object is free, since
+    it is the one written without braces — whether the file the build started at wrote it
+    or an `(import …)` standing at that file's root did.
 - **`get` reads out of a value it is handed**, and never out of the document being built.
   Reaching into the document under construction would make a template's meaning depend on the
   order its members happened to be evaluated in, and would let a document refer to itself;
@@ -555,7 +583,8 @@ are all the same in both, because they are the same code.
   at.
 - **`tot check` reads a template**, and reading one checks its forms: an unknown head, a wrong
   argument count, a computed parameter name or import path, an `(it)` with no `map` around it,
-  and a `map` inside another one's body. `--strict` applies its one lint too
+  a `map` inside another one's body, and a `get` whose path was written down and is not a
+  path. (A computed path can only be checked by building.) `--strict` applies its one lint too
   — the parity hazard is the language's, and a form is one more kind of value that can land on
   the wrong line.
   - **`--schema` on a template is refused.** A schema says what shape a document has, and a
@@ -590,6 +619,12 @@ rejected.
 - `--null=set` (the default) treats an overlay's `null` as the ordinary value it is.
   `--null=delete` removes the member instead, which is how an overlay takes something away.
   Deleting is a member-level operation: a `null` at the root, or inside an array, is data.
+  - **What a layer means does not depend on what is under it.** `a {gone null keep 2}` leaves
+    `a.gone` absent whether the base has an object at `a`, something of another kind, or
+    nothing: an overlay object that lands where there is no object to merge into is merged
+    into an empty one, so its nulls are dropped rather than written out as `null`. This is
+    what RFC 7396 does, and the alternative is a layer whose result changes when an unrelated
+    base file gains or loses a key.
 - Unlike `fmt`, one bad input ends the run. There is a single output, and a document merged
   from only some of its layers is worse than none.
 - Comments do not survive, the same way they do not through `from` — the fold is over values.
@@ -637,6 +672,9 @@ index   = "[" [0-9]+ "]"
     there is no answer to what would fill the gap if it were not.
   - Setting a member that exists leaves it where it was; a new one goes on the end. Key order
     is part of a document.
+  - A `set` that would nest the document deeper than 128 is refused, counting the steps of the
+    path and the value's own depth. `--create` builds as long a branch as the path names, and
+    past the limit that is a document nothing reads back.
 - A lone bareword means different things in the two positions, so the diagnostic differs.
   `svc` in a file is most likely a key that lost its value and is reported that way; as a
   value argument there is no key to lose one, so it is reported as a string needing quotes.
@@ -690,7 +728,10 @@ index   = "[" [0-9]+ "]"
     and a `Float`, whose equality is lexical, does not compare equal to itself afterwards.
 - Object key order is preserved in every direction.
 - Recursion is depth-limited so that pathological nesting is a diagnostic, not a stack
-  overflow.
+  overflow. The limit is 128, and it holds for what tot writes as well as what it reads: a
+  build, a `set`, and `to_string` each refuse a value nested deeper than the parser would take
+  back. The same number in both directions is the point — a tool that writes a file it cannot
+  read has lost the file.
 
 ## Composition (prospective)
 
