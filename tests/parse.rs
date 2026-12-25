@@ -586,3 +586,86 @@ fn the_offending_line_is_found_anywhere_in_a_file() {
         }
     }
 }
+
+/// A map looks a key up by scanning until it has enough members to keep an index. Nothing a
+/// caller can see changes at that size, in either direction, and removing a member leaves the
+/// ones after it where a lookup expects them.
+#[test]
+fn a_map_behaves_the_same_at_every_size() {
+    let int = |value: &Value| value.as_integer().and_then(tot::Integer::as_i64);
+    for members in [0, 1, 11, 12, 13, 14, 100] {
+        let mut map = tot::Map::new();
+        for i in 0..members {
+            assert!(map.insert(format!("k{i}"), Value::Integer(tot::Integer::from_i64(i))));
+        }
+        assert_eq!(map.len(), members as usize);
+        for i in 0..members {
+            let key = format!("k{i}");
+            assert!(map.contains_key(&key), "{key} of {members}");
+            assert_eq!(map.get(&key).and_then(int), Some(i));
+            assert!(!map.insert(key, Value::Null), "a second k{i} of {members}");
+        }
+        assert_eq!(map.get("absent"), None);
+        assert_eq!(map.remove("absent"), None);
+        assert_eq!(map.clone(), map);
+
+        // Take out every third member, front to back, and look for all of them after each.
+        let mut kept: Vec<i64> = (0..members).collect();
+        for gone in (0..members).step_by(3) {
+            let removed = map.remove(&format!("k{gone}"));
+            assert_eq!(removed.as_ref().and_then(int), Some(gone));
+            kept.retain(|&i| i != gone);
+            for i in 0..members {
+                let found = map.get(&format!("k{i}")).and_then(int);
+                assert_eq!(
+                    found,
+                    kept.contains(&i).then_some(i),
+                    "k{i} after k{gone} left"
+                );
+            }
+        }
+        let order: Vec<String> = kept.iter().map(|i| format!("k{i}")).collect();
+        assert_eq!(map.keys().collect::<Vec<_>>(), order);
+
+        // What is left can still be changed in place and added to.
+        if let Some(first) = kept.first() {
+            *map.get_mut(&format!("k{first}")).unwrap() = Value::Bool(true);
+            assert_eq!(map.get(&format!("k{first}")), Some(&Value::Bool(true)));
+        }
+        assert!(map.insert("k0".into(), Value::Null) || members == 0 || kept.contains(&0));
+        assert!(map.insert("new".into(), Value::Null));
+        assert_eq!(map.keys().last(), Some("new"));
+    }
+}
+
+/// A number keeps its spelling whatever its length. Short ones are held without an allocation
+/// and long ones are not, and which it was shows nowhere: not in the text, not in equality,
+/// and not in how the value prints.
+#[test]
+fn a_number_keeps_its_spelling_at_any_length() {
+    for digits in [1, 21, 22, 23, 24, 80] {
+        for text in [
+            "9".repeat(digits),
+            format!("-{}", "7".repeat(digits)),
+            format!("0.{}", "3".repeat(digits)),
+        ] {
+            let value = parse(&format!("n {text}")).unwrap();
+            let number = value.get("n").unwrap();
+            let spelled = match number {
+                Value::Integer(i) => i.as_str(),
+                Value::Float(f) => f.as_str(),
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(spelled, text);
+            assert_eq!(tot::format_value(&value), format!("n {text}\n"));
+            assert_eq!(parse(&format!("n {text}")).unwrap(), value);
+            assert_ne!(parse(&format!("n {text}0")).unwrap(), value);
+            if let Value::Integer(i) = number {
+                assert_eq!(format!("{i:?}"), format!("Integer({text:?})"));
+            }
+        }
+    }
+    let wide = tot::Integer::from_u128(u128::MAX);
+    assert_eq!(wide.as_u128(), Some(u128::MAX));
+    assert_eq!(wide, tot::Integer::from_u128(u128::MAX));
+}

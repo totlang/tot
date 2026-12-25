@@ -64,7 +64,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::error::{Error, Span};
-use crate::lex::{Dialect, Token, TokenKind, tokenize};
+use crate::lex::{Dialect, Token, TokenKind, cook, tokenize};
 use crate::parse::{MAX_DEPTH, bad_value, literal, lone_bareword, missing_value};
 use crate::path::{Path, kind};
 use crate::value::{Map, Value, nesting};
@@ -370,10 +370,10 @@ impl<'a> Parser<'a, '_> {
                 _ => {}
             }
 
-            let key_span = self.tokens[self.pos].span;
-            let key = match &self.tokens[self.pos].kind {
-                TokenKind::Str(s) => s.clone(),
-                TokenKind::Bareword => self.text(key_span).to_string(),
+            let token = self.tokens[self.pos];
+            let key_span = token.span;
+            let key = match token.kind {
+                TokenKind::Str { .. } | TokenKind::Bareword => cook(self.src, token).into_owned(),
                 // A computed key would make the shape of a document depend on evaluating it,
                 // and the shape is what a reader most needs to see without running anything.
                 TokenKind::LParen => {
@@ -414,16 +414,16 @@ impl<'a> Parser<'a, '_> {
     }
 
     fn value(&mut self) -> Result<Node, Error> {
-        let Some(token) = self.tokens.get(self.pos) else {
+        let Some(&token) = self.tokens.get(self.pos) else {
             let end = Span::new(self.src.len(), self.src.len());
             return Err(Error::new(end, "expected a value, found end of input"));
         };
         let span = token.span;
-        match token.kind.clone() {
-            TokenKind::Str(s) => {
+        match token.kind {
+            TokenKind::Str { .. } => {
                 self.pos += 1;
                 Ok(Node {
-                    kind: Kind::Literal(Value::String(s)),
+                    kind: Kind::Literal(Value::String(cook(self.src, token).into_owned())),
                     span,
                 })
             }

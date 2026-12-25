@@ -156,69 +156,71 @@ pub(crate) fn nesting(value: &Value) -> usize {
 /// Integer lexemes are canonical (leading zeros are a parse error), so equality is also value
 /// equality, apart from `-0`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Integer(String);
+pub struct Integer(Lexeme);
 
 impl Integer {
-    pub(crate) fn from_lexeme(lexeme: impl Into<String>) -> Self {
-        Integer(lexeme.into())
+    pub(crate) fn from_lexeme(lexeme: &str) -> Self {
+        Integer(Lexeme::new(lexeme))
     }
 
     /// Build from a machine integer.
     pub fn from_i64(value: i64) -> Self {
-        Integer(value.to_string())
+        Integer(Lexeme::new(&value.to_string()))
     }
 
     /// Build from an unsigned machine integer, including values above `i64::MAX`.
     pub fn from_u64(value: u64) -> Self {
-        Integer(value.to_string())
+        Integer(Lexeme::new(&value.to_string()))
     }
 
     /// Build from a wide machine integer.
     pub fn from_i128(value: i128) -> Self {
-        Integer(value.to_string())
+        Integer(Lexeme::new(&value.to_string()))
     }
 
     /// Build from a wide unsigned machine integer.
     pub fn from_u128(value: u128) -> Self {
-        Integer(value.to_string())
+        Integer(Lexeme::new(&value.to_string()))
     }
 
     /// The integer exactly as it was written.
     pub fn as_str(&self) -> &str {
-        &self.0
+        self.0.as_str()
     }
 
     /// The value as an `i64`, if it fits.
     pub fn as_i64(&self) -> Option<i64> {
-        self.0.parse().ok()
+        self.as_str().parse().ok()
     }
 
     /// The value as a `u64`, if it fits and is non-negative.
     pub fn as_u64(&self) -> Option<u64> {
-        self.0.parse().ok()
+        self.as_str().parse().ok()
     }
 
     /// The value as an `i128`, if it fits.
     pub fn as_i128(&self) -> Option<i128> {
-        self.0.parse().ok()
+        self.as_str().parse().ok()
     }
 
     /// The value as a `u128`, if it fits and is non-negative.
     pub fn as_u128(&self) -> Option<u128> {
-        self.0.parse().ok()
+        self.as_str().parse().ok()
     }
 
     /// The value as an `f64`, which may lose precision and saturates to an infinity for a
     /// lexeme wider than a float can hold.
     pub fn as_f64(&self) -> f64 {
         // Every construction path produces `-?[0-9]+`, which always parses.
-        self.0.parse().expect("an integer lexeme is always numeric")
+        self.as_str()
+            .parse()
+            .expect("an integer lexeme is always numeric")
     }
 }
 
 impl fmt::Display for Integer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(self.as_str())
     }
 }
 
@@ -227,11 +229,11 @@ impl fmt::Display for Integer {
 /// Equality is lexical, so `1.0`, `1.00`, and `1e0` are three different `Float`s even though
 /// they denote the same number. Compare [`as_f64`](Float::as_f64) for value equality.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Float(String);
+pub struct Float(Lexeme);
 
 impl Float {
-    pub(crate) fn from_lexeme(lexeme: impl Into<String>) -> Self {
-        Float(lexeme.into())
+    pub(crate) fn from_lexeme(lexeme: &str) -> Self {
+        Float(Lexeme::new(lexeme))
     }
 
     /// Build from a machine float. Returns `None` for infinities and NaN, which tot has no
@@ -247,7 +249,9 @@ impl Float {
     /// assert_eq!(tot::Float::from_f64(1e300).unwrap().as_str(), "1e300");
     /// ```
     pub fn from_f64(value: f64) -> Option<Self> {
-        value.is_finite().then(|| Float(format!("{value:?}")))
+        value
+            .is_finite()
+            .then(|| Float(Lexeme::new(&format!("{value:?}"))))
     }
 
     /// Build from a single-precision float. Returns `None` for infinities and NaN.
@@ -255,19 +259,21 @@ impl Float {
     /// Goes through the `f32`'s own shortest spelling, so `0.1f32` stays `0.1` rather than
     /// becoming the `0.10000000149011612` that widening it to `f64` would produce.
     pub fn from_f32(value: f32) -> Option<Self> {
-        value.is_finite().then(|| Float(format!("{value:?}")))
+        value
+            .is_finite()
+            .then(|| Float(Lexeme::new(&format!("{value:?}"))))
     }
 
     /// The float exactly as it was written, which may be a form JSON does not accept
     /// (`1.`, `.1`). [`Display`](std::fmt::Display) gives the normalized form.
     pub fn as_str(&self) -> &str {
-        &self.0
+        self.0.as_str()
     }
 
     /// The value as an `f64`, which is always finite: the parser rejects a lexeme that
     /// overflows one, and the constructors refuse a non-finite value.
     pub fn as_f64(&self) -> f64 {
-        self.0
+        self.as_str()
             .parse()
             .expect("a float lexeme always denotes a finite float")
     }
@@ -277,7 +283,7 @@ impl Float {
 /// `0.1`. Every other lexeme is already valid JSON and is written verbatim.
 impl fmt::Display for Float {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = &self.0;
+        let s = self.as_str();
         let Some(dot) = s.find('.') else {
             return f.write_str(s); // exponent-only form, e.g. `6e23`
         };
@@ -294,14 +300,71 @@ impl fmt::Display for Float {
     }
 }
 
+/// The text of a number, held in place when it is short — which a number nearly always is.
+///
+/// A number keeps its spelling, and as a `String` that was an allocation for every number in
+/// a document. This is the size of a `String` and allocates only for a lexeme too long to sit
+/// inside it: a bignum, or a float written out to more digits than a float holds.
+#[derive(Clone, PartialEq, Eq)]
+enum Lexeme {
+    /// The length, then the bytes, with zeros after them so that equal texts compare equal.
+    Inline(u8, [u8; Lexeme::INLINE]),
+    Heap(Box<str>),
+}
+
+impl Lexeme {
+    /// What fits beside the length and the tag in the three words a `String` takes.
+    const INLINE: usize = 22;
+
+    fn new(text: &str) -> Self {
+        if text.len() <= Self::INLINE {
+            let mut bytes = [0; Self::INLINE];
+            bytes[..text.len()].copy_from_slice(text.as_bytes());
+            Lexeme::Inline(text.len() as u8, bytes)
+        } else {
+            Lexeme::Heap(text.into())
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            Lexeme::Inline(len, bytes) => {
+                std::str::from_utf8(&bytes[..usize::from(*len)]).expect("copied from a str")
+            }
+            Lexeme::Heap(text) => text,
+        }
+    }
+}
+
+/// As the text, so that an [`Integer`] still debug-prints as `Integer("42")`.
+impl fmt::Debug for Lexeme {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
 /// An insertion-ordered map with unique keys.
 ///
 /// Key order is preserved so that documents round-trip in the order they were written.
 #[derive(Debug, Clone, Default)]
 pub struct Map {
     entries: Vec<(String, Value)>,
-    index: HashMap<String, usize>,
+    /// Where each key sits in `entries`, once there are enough members to want it.
+    ///
+    /// Most objects in a config file have a handful of members. Scanning those is faster than
+    /// hashing the key, and without an index the object is one allocation holding each key
+    /// once. An index is built the first time a map outgrows [`SCANNED_MEMBERS`], so a large
+    /// object is still looked up in constant time, and it is boxed so that every small map
+    /// — and with it every [`Value`] — is not made the size of an empty hash table.
+    #[expect(
+        clippy::box_collection,
+        reason = "the box is what keeps a map without an index small"
+    )]
+    index: Option<Box<HashMap<String, usize>>>,
 }
+
+/// How many members a [`Map`] holds before it keeps an index of them.
+const SCANNED_MEMBERS: usize = 12;
 
 impl Map {
     /// An empty map.
@@ -319,14 +382,22 @@ impl Map {
         self.entries.is_empty()
     }
 
+    /// Where `key` is in `entries`.
+    fn position(&self, key: &str) -> Option<usize> {
+        match &self.index {
+            Some(index) => index.get(key).copied(),
+            None => self.entries.iter().position(|(name, _)| name == key),
+        }
+    }
+
     /// Whether `key` is present.
     pub fn contains_key(&self, key: &str) -> bool {
-        self.index.contains_key(key)
+        self.position(key).is_some()
     }
 
     /// The value for `key`, if present.
     pub fn get(&self, key: &str) -> Option<&Value> {
-        self.index.get(key).map(|&i| &self.entries[i].1)
+        self.position(key).map(|i| &self.entries[i].1)
     }
 
     /// The value for `key`, for changing it in place.
@@ -335,18 +406,21 @@ impl Map {
     /// is already here, because a duplicate is a parse error in the language and last-wins is
     /// not a rule tot has.
     pub fn get_mut(&mut self, key: &str) -> Option<&mut Value> {
-        let i = *self.index.get(key)?;
+        let i = self.position(key)?;
         Some(&mut self.entries[i].1)
     }
 
     /// Removes a member, returning its value. Later members keep their order.
     pub fn remove(&mut self, key: &str) -> Option<Value> {
-        let i = self.index.remove(key)?;
+        let i = self.position(key)?;
         let (_, value) = self.entries.remove(i);
-        // Everything after the hole shifted down by one.
-        for slot in self.index.values_mut() {
-            if *slot > i {
-                *slot -= 1;
+        if let Some(index) = &mut self.index {
+            index.remove(key);
+            // Everything after the hole shifted down by one.
+            for slot in index.values_mut() {
+                if *slot > i {
+                    *slot -= 1;
+                }
             }
         }
         Some(value)
@@ -372,12 +446,36 @@ impl Map {
     /// Appends a member. Returns `false` without modifying the map if `key` is already
     /// present — duplicate keys are a parse error in tot, so the caller reports it.
     pub fn insert(&mut self, key: String, value: Value) -> bool {
-        if self.index.contains_key(&key) {
+        if self.contains_key(&key) {
             return false;
         }
-        self.index.insert(key.clone(), self.entries.len());
-        self.entries.push((key, value));
+        self.push_unique(key, value);
         true
+    }
+
+    /// Appends a member whose key the caller has already found to be absent.
+    ///
+    /// The parser looks before it builds the member, because a duplicate has to be reported
+    /// with the key it still holds, and should not then pay for a second look here.
+    pub(crate) fn push_unique(&mut self, key: String, value: Value) {
+        let at = self.entries.len();
+        match &mut self.index {
+            Some(index) => {
+                index.insert(key.clone(), at);
+            }
+            None if at >= SCANNED_MEMBERS => {
+                let mut index: HashMap<String, usize> = self
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (name, _))| (name.clone(), i))
+                    .collect();
+                index.insert(key.clone(), at);
+                self.index = Some(Box::new(index));
+            }
+            None => {}
+        }
+        self.entries.push((key, value));
     }
 }
 
@@ -400,20 +498,31 @@ impl PartialEq for Map {
 
 /// Writes the contents of a string with escapes applied, without the surrounding quotes.
 /// tot's escapes are JSON's, so both emitters share this.
+///
+/// Everything that needs an escape is a single ASCII byte, so the text between two of them is
+/// copied in one piece rather than a character at a time. Most strings have none, and are one
+/// copy.
 pub(crate) fn write_escaped(out: &mut String, s: &str) {
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
+    // Where the text not yet written begins.
+    let mut run = 0;
+    for (i, b) in s.bytes().enumerate() {
+        if b >= 0x20 && b != b'"' && b != b'\\' {
+            continue;
+        }
+        out.push_str(&s[run..i]);
+        run = i + 1;
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            0x08 => out.push_str("\\b"),
+            0x0c => out.push_str("\\f"),
+            b => {
+                let _ = write!(out, "\\u{b:04x}");
             }
-            c => out.push(c),
         }
     }
+    out.push_str(&s[run..]);
 }

@@ -99,6 +99,10 @@ on Windows name the files.
 - **`.tot` and `.tott` are the same code.** The dialects differ in whether parens are
   delimiters and in nothing else. A fix to numbers, strings, or diagnostics lands in both or
   it is not finished.
+- **One walk decides what parses.** `tot fmt` and `tot check` ask the same `Parser` in
+  `src/parse.rs` that `parse` uses, through a sink that keeps nothing, so what one accepts the
+  other reads. Do not write a second checker to save the work. A token holds no text, and
+  `cook` in `src/lex.rs` is the one place a string's value is read from the source.
 - **Errors carry a span, and diagnostics point at the cause.** A missing value is reported
   against its key, never as an unexpected EOF. A location in a message is a real `tot get`
   path.

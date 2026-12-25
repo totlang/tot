@@ -6,8 +6,10 @@
 //! everything between two tokens is whitespace, `,`/`:`, or a comment, so no second lexer is
 //! needed.
 
+use std::borrow::Cow;
+
 use crate::error::{Error, Span};
-use crate::lex::{Dialect, Token, TokenKind, can_be_bare};
+use crate::lex::{Dialect, Token, TokenKind, can_be_bare, cook};
 use crate::value::write_escaped;
 
 /// One line of the run-up to an item.
@@ -75,13 +77,13 @@ pub(crate) struct Collection<'a> {
 
 /// A member's key, carrying what the formatter and the lints each need.
 #[derive(Debug)]
-pub(crate) struct Key {
+pub(crate) struct Key<'a> {
     /// The key as it should be written: unquoted where that is legal, and otherwise the
     /// author's own quoting, escapes and all.
-    pub text: String,
+    pub text: Cow<'a, str>,
     /// The key itself, unescaped. This is the string the document actually has, which is what
     /// a path is built from; `text` is a spelling of it.
-    pub name: String,
+    pub name: Cow<'a, str>,
     /// Where the key sits in the source, for diagnostics.
     pub span: Span,
     /// Whether a newline separates the key from the first token of its value.
@@ -92,7 +94,7 @@ pub(crate) struct Key {
 pub(crate) struct Item<'a> {
     pub lead: Vec<Lead<'a>>,
     /// `None` for array elements.
-    pub key: Option<Key>,
+    pub key: Option<Key<'a>>,
     pub value: Node<'a>,
     /// A comment that followed the value on the same line.
     pub trailing: Option<&'a str>,
@@ -219,6 +221,12 @@ impl<'a> Builder<'a, '_> {
     fn split_gap(&self, after_item: bool) -> (Option<&'a str>, Vec<Lead<'a>>) {
         let gap = self.gap();
         let has_next = self.pos < self.tokens.len();
+        // Nearly every gap is a separator or two with the next token on the same line. That
+        // holds no comment and no line of its own, and is not worth a list of lines to find
+        // out.
+        if has_next && !gap.contains('\n') {
+            return (None, Vec::new());
+        }
         let segments: Vec<&str> = gap.split('\n').collect();
 
         let mut trailing = None;
@@ -247,14 +255,14 @@ impl<'a> Builder<'a, '_> {
 
     fn item(&mut self, keyed: bool, mut lead: Vec<Lead<'a>>) -> Result<Item<'a>, Error> {
         let key = if keyed {
-            let token = self.tokens.get(self.pos).ok_or_else(internal)?;
+            let token = *self.tokens.get(self.pos).ok_or_else(internal)?;
             let span = token.span;
             let raw = &self.src[span.start..span.end];
-            let (text, name) = match &token.kind {
-                TokenKind::Str(cooked) => (render_key(raw, cooked, self.dialect), cooked.clone()),
-                TokenKind::Bareword => (render_key(raw, raw, self.dialect), raw.to_string()),
+            let name = match token.kind {
+                TokenKind::Str { .. } | TokenKind::Bareword => cook(self.src, token),
                 _ => return Err(internal()),
             };
+            let text = render_key(raw, &name, self.dialect);
             self.pos += 1;
 
             // The gap between a key and the start of its value is exactly what
@@ -291,11 +299,11 @@ impl<'a> Builder<'a, '_> {
     fn node(&mut self) -> Result<Node<'a>, Error> {
         let token = self.tokens.get(self.pos).ok_or_else(internal)?;
         let span = token.span;
-        match token.kind.clone() {
+        match token.kind {
             TokenKind::LBrace => Ok(Node::Object(self.collection(Shape::Object)?)),
             TokenKind::LBracket => Ok(Node::Array(self.collection(Shape::Array)?)),
             TokenKind::LParen => self.form(),
-            TokenKind::Str(_) | TokenKind::Bareword => {
+            TokenKind::Str { .. } | TokenKind::Bareword => {
                 self.pos += 1;
                 Ok(Node::Scalar(&self.src[span.start..span.end]))
             }
@@ -397,16 +405,18 @@ impl<'a> Builder<'a, '_> {
 /// bareword opening with a mark — the lexer dropped only the first — and written back as it
 /// was found it leads the file again, where the next read drops that one too. There is no
 /// author quoting to fall back on there, so this puts quotes on.
-fn render_key(raw: &str, cooked: &str, dialect: Dialect) -> String {
+///
+/// Either way the spelling is nearly always already in the source, and is borrowed from it.
+fn render_key<'a>(raw: &'a str, cooked: &Cow<'a, str>, dialect: Dialect) -> Cow<'a, str> {
     if can_be_bare(cooked, dialect) {
-        cooked.to_string()
+        cooked.clone()
     } else if raw.starts_with('"') {
-        raw.to_string()
+        Cow::Borrowed(raw)
     } else {
         let mut out = String::from("\"");
         write_escaped(&mut out, cooked);
         out.push('"');
-        out
+        Cow::Owned(out)
     }
 }
 

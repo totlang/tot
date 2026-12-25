@@ -526,3 +526,48 @@ fn invalid_templates_are_refused() {
     assert!(format("(a) 1").is_ok());
     assert!(format_template("(a) 1").is_err());
 }
+
+/// The formatter and the linter check a document without building its value, and keep an
+/// object's keys in a list until there are enough to want a set. A duplicate is the one thing
+/// that check has to remember anything for, so it is tried either side of that switch, and
+/// with the two spellings of a key that only reading the escape shows to be one key.
+#[test]
+fn a_duplicate_key_is_refused_without_building_the_value() {
+    for members in [2, 15, 16, 17, 18, 40, 400] {
+        for repeated in [0, members / 2, members - 1] {
+            for spelling in [format!("k{repeated}"), format!("\"\\u006b{repeated}\"")] {
+                let mut src: String = (0..members).map(|i| format!("k{i} {i}\n")).collect();
+                src.push_str(&format!("{spelling} null\n"));
+
+                let expected = parse(&src).expect_err("a duplicate");
+                assert_eq!(expected.message, format!("duplicate key `k{repeated}`"));
+                assert_eq!(format(&src).unwrap_err(), expected, "{members} members");
+                assert_eq!(tot::lint(&src).unwrap_err(), expected, "{members} members");
+            }
+        }
+
+        // Inside a nested object too, where the keys of the one before are done with.
+        let body: String = (0..members).map(|i| format!("k{i} {i} ")).collect();
+        assert!(format(&format!("a {{{body}}} b {{{body}}}")).is_ok());
+        let error = format(&format!("a {{{body}}} b {{{body} k0 1}}")).unwrap_err();
+        assert_eq!(error.message, "duplicate key `k0`");
+    }
+}
+
+/// A key or a string with an escape in it is read from the source when something wants its
+/// value, rather than when it is lexed. Reading it then gives what the lexer saw.
+#[test]
+fn an_escaped_key_is_unquoted_when_its_value_allows() {
+    assert_eq!(f(r#""\u0061\u0062" 1"#), "ab 1\n");
+    assert_eq!(f(r#""a\tb" 1"#), "\"a\\tb\" 1\n");
+    assert_eq!(
+        f("\"caf\\u00e9\" \"\\ud83d\\ude00 \\\"q\\\"\""),
+        "café \"\\ud83d\\ude00 \\\"q\\\"\"\n"
+    );
+    assert_eq!(
+        parse("\"caf\\u00e9\" \"\\ud83d\\ude00 \\\"q\\\"\"")
+            .unwrap()
+            .get("café"),
+        Some(&Value::String("😀 \"q\"".into()))
+    );
+}
